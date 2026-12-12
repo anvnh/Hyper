@@ -2,11 +2,11 @@
 name="hyper-desktop"
 version="0.1.0"
 edition="2021"
-default-run="hyper-desktop"
+default-run="hyper-manager"
 description="Hyper download manager"
 
 [[bin]]
-name="hyper-desktop"
+name="hyper-manager"
 path="src/main.rs"
 
 [features]
@@ -31,6 +31,9 @@ base64="0.22"
 tokio-util={version="0.7",features=["rt"]}
 sha2="0.10"
 same-file="1"
+percent-encoding="2"
+open="5"
+rfd="0.15"
 httpdate="1"
 tempfile="3"
 

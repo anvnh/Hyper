@@ -5,6 +5,7 @@ mod scheduler;
 mod ipc;
 mod network;
 mod publish;
+mod management;
 use database::*;
 use ipc::native;
 use scheduler::run;
@@ -30,6 +31,9 @@ struct Job {
     id: i64,
     url: String,
     name: String,
+    #[serde(default)] directory: Option<PathBuf>,
+    #[serde(default)] custom_name: bool,
+    #[serde(default)] partial_key: String,
     status: String,
     at: u64,
     queue: String,
@@ -94,6 +98,7 @@ struct App {
 impl App {
     fn new(db:Connection,folder:PathBuf,rate:u64,shot:Option<PathBuf>) -> R<Shared> {
         let cfg = Settings::load(&db)?;
+        management::recover_cleanup(&db, &folder)?;
         Ok(Arc::new(Self {
             db:Mutex::new(db),folder,rate:AtomicU64::new(rate),shot,
             config:Mutex::new((cfg,cfg.client()?)),active:Mutex::default(),
@@ -132,7 +137,7 @@ fn main(){
  if fs2::FileExt::try_lock_exclusive(&f).is_err(){return}
  Some(f)
  }else{None};
- tauri::Builder::default().invoke_handler(tauri::generate_handler![ipc::action]).setup(move|app|{
+ tauri::Builder::default().invoke_handler(tauri::generate_handler![ipc::action,ipc::choose_directory]).setup(move|app|{
  let win=app.get_webview_window("main").unwrap();
  win.set_icon(tauri::include_image!("icons/128x128.png"))?;
  let folder=app.path().download_dir()?.join("Hyper");
@@ -166,5 +171,5 @@ fn main(){
 }
 #[cfg(test)]mod tests{
  use super::*;
- #[test]fn queue(){let mut db=database(":memory:".into()).unwrap();assert!(enqueue(&mut db,"file:///x",0,"Main",false).is_err());enqueue(&mut db,"https://example.org/a.zip",42,"Main",false).unwrap();let j=jobs(&db).unwrap().pop().unwrap();assert_eq!((j.name.as_str(),j.at),("1-a.zip",42));}
+ #[test]fn queue(){let mut db=database(":memory:".into()).unwrap();assert!(enqueue(&mut db,"file:///x",0,"Main",false).is_err());enqueue(&mut db,"https://example.org/a.zip",42,"Main",false).unwrap();let j=jobs(&db).unwrap().pop().unwrap();assert_eq!((j.name.as_str(),j.at),("a.zip",42));}
 }

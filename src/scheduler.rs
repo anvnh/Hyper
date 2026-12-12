@@ -66,11 +66,13 @@ pub(super) async fn run(s: Shared) {
                 };
                 if let Some(id) = ids.remove(&task) {
                     if let Err(e) = outcome {
-                        if let Err(db_error) = s.update(id, &format!("Failed · {e}")) {
+                        if let Err(db_error) = s.update(id, &format!("Failed · {e:#}")) {
                             eprintln!("Could not record failure for {id}: {db_error}");
                         }
                     }
-                    s.active.lock().unwrap().remove(&id);
+                    if let Err(e) = management::joined(&s, id) {
+                        eprintln!("Job cleanup failed for {id}: {e}");
+                    }
                 }
             }
             _ = s.wake.notified() => {}

@@ -34,7 +34,7 @@ fn check(r: &Response, start: u64, end: u64, size: u64) -> bool {
 
 fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Vec<Segment>> {
     let mut parts = vec![];
-    let available = fs2::available_space(&w.folder)?;
+    let available = fs2::available_space(j.folder(&w.folder))?;
     let current = std::fs::metadata(path)?.len();
     ensure!(j.size.saturating_sub(current) <= available, "Insufficient disk space");
     if reuse && std::fs::metadata(path)?.len() == j.size {
@@ -67,7 +67,7 @@ fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Ve
         for part in &mut parts {
             ensure!(!w.cancel.is_cancelled(), "Stopped");
             if let Some(expected) = &part.digest {
-                let actual = publish::hash(&mut file, part.start, part.end, &mut Sha256::new())?;
+                let actual = publish::hash(&mut file, part.start, part.end, None)?;
                 if expected == &actual {
                     j.done += part.end - part.start;
                 } else {
@@ -113,6 +113,10 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
                 part: &Path, start: u64, end: Option<u64>) -> R<(u64,String)> {
     let mut file = tokio::fs::OpenOptions::new().write(true).open(part).await?;
     file.seek(std::io::SeekFrom::Start(start)).await?;
+    // Keep a bounded write buffer per connection. Await each queued disk write
+    // before allowing cancellation to release the file to another worker.
+    const BATCH: usize = 256 * 1024;
+    let mut buffer = Vec::with_capacity(BATCH);
     let mut pos = start;
     let mut hash = Sha256::new();
     loop {
@@ -138,8 +142,12 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
             }
             pos = pos.checked_add(data.len() as u64).ok_or_else(|| anyhow::anyhow!("Length overflow"))?;
             ensure!(end.is_none_or(|limit| pos <= limit), "Oversized response");
-            file.write_all(data).await?;
-            file.flush().await?;
+            buffer.extend_from_slice(data);
+            if buffer.len() >= BATCH {
+                file.write_all(&buffer).await?;
+                file.flush().await?;
+                buffer.clear();
+            }
             hash.update(data);
             w.meter.written.fetch_add(data.len() as u64, Relaxed);
             w.bytes.fetch_add(data.len() as u64, Relaxed);
@@ -148,6 +156,8 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
     if end.is_some_and(|limit| pos != limit) {
         return Err(Transient("Incomplete body".into()).into());
     }
+    file.write_all(&buffer).await?;
+    file.flush().await?;
     file.sync_all().await?;
     permit.success();
     Ok((pos, format!("{:x}", hash.finalize())))
@@ -208,7 +218,7 @@ async fn ranges(w: &Arc<Worker>, j: &mut Job, path: &Path, width: usize, reuse: 
         let mut total = Sha256::new();
         for p in parts {
             ensure!(!token.is_cancelled(), "Stopped");
-            let hash = publish::hash(&mut file, p.start, p.end, &mut total)?;
+            let hash = publish::hash(&mut file, p.start, p.end, Some(&mut total))?;
             ensure!(Some(hash) == p.digest, "Segment checksum mismatch");
         }
         Ok(format!("{:x}", total.finalize()))
@@ -216,9 +226,11 @@ async fn ranges(w: &Arc<Worker>, j: &mut Job, path: &Path, width: usize, reuse: 
 }
 
 pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
-    let path = w.folder.join(format!(".hyper-{}.part", j.id));
+    let folder = j.folder(&w.folder).to_owned();
+    ensure!(folder.is_dir(), "Download folder is missing or unavailable");
+    let path = j.partial(&w.folder);
     if j.digest.is_empty() {
-        if j.done > 0 && !path.try_exists()? && w.folder.ends_with("Hyper") {
+        if j.done > 0 && !path.try_exists()? && folder == w.folder && folder.ends_with("Hyper") {
             let old = w.folder.with_file_name("Brook").join(format!(".brook-{}.part", j.id));
             if old.try_exists()? {
                 publish::move_new(&old, &path)?;
@@ -228,7 +240,7 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
             ensure!(std::fs::symlink_metadata(&path)?.is_file(), "Invalid partial file");
             // Earlier versions could leave the destination linked to the partial
             // after a crash. Never write through that alias.
-            let dest = w.folder.join(&j.name);
+            let dest = j.destination(&w.folder)?;
             if dest.try_exists()? && same_file::is_same_file(&path, &dest)? {
                 std::fs::remove_file(&path)?;
                 File::create_new(&path)?;
@@ -242,6 +254,13 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
                 _ = w.cancel.cancelled() => bail!("Stopped"),
                 res = get(&w, &j.url, probe.then_some((0, 0)), "") => res?,
             };
+            if !j.custom_name && r.status().is_success() {
+                if let Some(name) = r.headers().get(CONTENT_DISPOSITION)
+                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                    .and_then(management::disposition) {
+                    j.name = name;
+                }
+            }
             let total = r.headers().get(CONTENT_RANGE).and_then(|h| h.to_str().ok())
                 .and_then(|h| h.rsplit('/').next()?.parse::<u64>().ok()).unwrap_or(0);
             if probe && check(&r, 0, 1, total) && strong(&r).is_some() {

@@ -3,7 +3,7 @@ use anyhow::ensure;
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
 
-pub fn hash(file: &mut File, start: u64, end: u64, whole: &mut Sha256) -> R<String> {
+pub fn hash(file: &mut File, start: u64, end: u64, mut whole: Option<&mut Sha256>) -> R<String> {
     file.seek(SeekFrom::Start(start))?;
     let mut local = Sha256::new();
     let mut left = end.checked_sub(start).ok_or_else(|| anyhow::anyhow!("Invalid offsets"))?;
@@ -12,7 +12,7 @@ pub fn hash(file: &mut File, start: u64, end: u64, whole: &mut Sha256) -> R<Stri
         let n = left.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n])?;
         local.update(&buf[..n]);
-        whole.update(&buf[..n]);
+        if let Some(total) = &mut whole { total.update(&buf[..n]); }
         left -= n as u64;
     }
     Ok(format!("{:x}", local.finalize()))
@@ -41,18 +41,19 @@ pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     File::open(to.parent().unwrap())?.sync_all()
 }
 
+pub fn file_digest(path: &Path, size: u64) -> R<String> {
+    hash(&mut File::open(path)?, 0, size, None)
+}
+
 pub fn finish(w: &Worker, job: &mut Job, part: &Path) -> R<()> {
     ensure!(!job.digest.is_empty() && job.done == job.size, "Incomplete finalization");
-    let dest = w.folder.join(&job.name);
-    ensure!(dest.parent() == Some(w.folder.as_path()), "Invalid filename");
+    let dest = job.destination(&w.folder)?;
     let present = part.try_exists()?;
     let source = if present { part } else { dest.as_path() };
     let info = std::fs::symlink_metadata(source)?;
     ensure!(info.is_file() && info.len() == job.size, "Final file length changed");
-    let mut file = File::open(source)?;
-    let digest = hash(&mut file, 0, job.size, &mut Sha256::new())?;
+    let digest = file_digest(source, job.size)?;
     ensure!(digest == job.digest, "Final SHA-256 verification failed");
-    drop(file);
     job.status = "Finalizing".into();
     w.checkpoint(job)?;
     if present {
@@ -62,8 +63,8 @@ pub fn finish(w: &Worker, job: &mut Job, part: &Path) -> R<()> {
             match move_new(part, &candidate) {
                 Ok(()) => break,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    job.name = format!("{i}-{original}");
-                    candidate = w.folder.join(&job.name);
+                    job.name = management::collision(&original, i);
+                    candidate = job.destination(&w.folder)?;
                     let db = w.db.lock().unwrap();
                     save(&db, job)?;
                 }

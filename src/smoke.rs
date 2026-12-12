@@ -98,7 +98,7 @@ async fn scenario() -> R<String> {
     // Recreate the legacy on-disk layout before reopening the same database.
     sleep(Duration::from_millis(50)).await;
     let legacy = old.join(format!(".brook-{}.part", first.id));
-    std::fs::rename(new.join(format!(".hyper-{}.part", first.id)), &legacy)?;
+    std::fs::rename(first.partial(&new), &legacy)?;
     seen.store(0, Relaxed);
     gate.store(SIZE, Relaxed);
     let restored = open(folder.path())?;
@@ -121,7 +121,7 @@ async fn scenario() -> R<String> {
 }
 
 pub async fn exercise() -> R<String> {
-    timeout(Duration::from_secs(14),async {
+    timeout(Duration::from_secs(28),async {
         let (message,policy,limits,integrity,checkpoint)=tokio::try_join!(
             scenario(), policy_check(), limit_check(), integrity_check(), checkpoint_check()
         )?;
@@ -129,7 +129,9 @@ pub async fn exercise() -> R<String> {
         let crash = process_restart().await?;
         #[cfg(any(not(debug_assertions), test))]
         let crash = "subprocess check runs in debug desktop capture";
-        Ok(format!("{message}; {policy}; {limits}; {integrity}; {checkpoint}; {crash}"))
+        let times = benchmark().await?;
+        let management = management_check().await?;
+        Ok(format!("8 MiB loopback ms {times:?}; {message}; {policy}; {limits}; {integrity}; {checkpoint}; {crash}; {management}"))
     }).await?
 }
 
@@ -263,7 +265,7 @@ async fn integrity_check() -> R<String> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/sample",listener.local_addr()?);
     enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
-    let existing = state.folder.join("1-sample");
+    let existing = state.folder.join("sample");
     std::fs::write(&existing, b"keep me")?;
     let worker = tokio::spawn(run(state.clone()));
     let (mut probe, _) = receive(&listener).await?;
@@ -291,7 +293,7 @@ async fn integrity_check() -> R<String> {
         if read(&state.db.lock().unwrap(),2)?.status == "Complete" {break;}
         sleep(Duration::from_millis(20)).await;
     }
-    ensure!(digest(&std::fs::read(state.folder.join("2-sample"))?) == digest(b"hello"));
+    ensure!(digest(&std::fs::read(state.folder.join("sample (2)"))?) == digest(b"hello"));
     enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
     let (mut socket, _) = receive(&listener).await?;
     socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
@@ -299,7 +301,7 @@ async fn integrity_check() -> R<String> {
         if read(&state.db.lock().unwrap(),3)?.status.starts_with("Failed") {break;}
         sleep(Duration::from_millis(20)).await;
     }
-    ensure!(!state.folder.join("3-sample").exists());
+    ensure!(!state.folder.join("sample (3)").exists());
     state.config.lock().unwrap().0.retries = 0;
     enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
     let (mut truncated, _) = receive(&listener).await?;
@@ -310,7 +312,7 @@ async fn integrity_check() -> R<String> {
         if read(&state.db.lock().unwrap(), 4)?.status.starts_with("Failed") {break;}
         sleep(Duration::from_millis(20)).await;
     }
-    ensure!(!state.folder.join("4-sample").exists());
+    ensure!(!state.folder.join("sample (3)").exists());
     worker.abort();
     let _ = worker.await;
     // Reopen the journal at both sides of the atomic rename.
@@ -319,7 +321,7 @@ async fn integrity_check() -> R<String> {
         pending.status = "Finalizing".into();
         let dest = state.folder.join(&pending.name);
         if !renamed {
-            publish::move_new(&dest, &state.folder.join(".hyper-1.part"))?;
+            publish::move_new(&dest, &pending.partial(&state.folder))?;
         }
         save(&state.db.lock().unwrap(), &pending)?;
         let restarted = open(root)?;
@@ -367,7 +369,7 @@ async fn checkpoint_check() -> R<String> {
     job.done = 2 * BLOCK;
     let mut bytes = vec![0; 3 * BLOCK as usize];
     bytes[2 * BLOCK as usize..].fill(3);
-    std::fs::write(state.folder.join(".hyper-1.part"), &bytes)?;
+    std::fs::write(job.partial(&state.folder), &bytes)?;
     {
         let db = state.db.lock().unwrap();
         save(&db,&job)?;
@@ -457,4 +459,138 @@ async fn process_restart() -> R<&'static str> {
     let expected: Vec<_> = (1..=8u8).flat_map(|n| vec![n; BLOCK as usize]).collect();
     ensure!(digest(&std::fs::read(state.folder.join(job.name))?) == digest(&expected));
     Ok("abrupt child process exit after 1 MiB, SQLite reopen and 8 MiB SHA-256 passed")
+}
+
+async fn benchmark() -> R<Vec<u128>> {
+    let temp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    std::fs::create_dir(temp.path().join("Hyper"))?;
+    let state = open(temp.path())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve(socket, Arc::new(AtomicU64::new(SIZE)), Arc::new(AtomicU64::new(0))));
+        }
+    });
+    let expected: Vec<_> = (1..=8u8).flat_map(|n| vec![n; BLOCK as usize]).collect();
+    let expected = digest(&expected);
+    let mut times = Vec::new();
+    for id in 1..=5 {
+        let mut job = {
+            let mut db = state.db.lock().unwrap();
+            enqueue(&mut db, &format!("http://{addr}/bench{id}"), 0, "Main", false)?;
+            read(&db, id)?
+        };
+        job.status = "Downloading".into();
+        save(&state.db.lock().unwrap(), &job)?;
+        let client = state.config.lock().unwrap().1.clone();
+        let worker = state.start(&job, client);
+        let start = std::time::Instant::now();
+        engine::transfer(worker, job, 8).await?;
+        times.push(start.elapsed().as_millis());
+        let done = read(&state.db.lock().unwrap(), id)?;
+        ensure!(done.digest == expected && done.status == "Complete");
+        ensure!(digest(&std::fs::read(state.folder.join(done.name))?) == expected);
+    }
+    server.abort();
+    Ok(times)
+}
+
+
+async fn status(s: &Shared, id: i64, prefix: &str) -> R<Job> {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let job = read(&s.db.lock().unwrap(), id)?;
+            if job.status.starts_with(prefix) { return Ok(job); }
+            sleep(Duration::from_millis(15)).await;
+        }
+    }).await?
+}
+
+async fn management_check() -> R<&'static str> {
+    use management::External;
+    use ipc::handle;
+    let tmp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let root = tmp.path();
+    let state = open(root)?;
+    let default = root.join("資料");
+    let custom = root.join("ส่วนตัว");
+    let mut options = json!(Settings::default());
+    options["directory"] = json!(default);
+    handle(&state, "settings", options)?;
+    ensure!(management::default_folder(&open(root)?.db.lock().unwrap())? == Some(default.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let link = format!("http://{address}/%E2%9C%93.txt");
+    let add = json!({"url":link});
+    handle(&state, "add", add.clone())?;
+    ensure!(read(&state.db.lock().unwrap(),1)?.name == "✓.txt");
+    ensure!(handle(&state, "add", json!({"url":link,"name":"../other"})).is_err());
+    ensure!(management::disposition("attachment; filename=\"résumé; 1.pdf\"").as_deref() == Some("résumé; 1.pdf"));
+    ensure!(management::disposition("attachment; filename*=UTF-8''..%2Fescape").is_none());
+    let user_name = "รายงาน ✓.txt";
+    handle(&state, "add", json!({"url":link,"name":user_name,"directory":custom}))?;
+    let ids = json!([1,2]);
+    handle(&state, "pause", ids.clone())?;
+    ensure!(jobs(&state.db.lock().unwrap())?.iter().all(|j| j.status=="Paused"));
+    handle(&state, "resume", ids)?;
+    ensure!(jobs(&state.db.lock().unwrap())?.iter().all(|j| j.status=="Queued"));
+    let old = default.join("文書.txt");
+    std::fs::write(&old, b"original")?;
+    let runner = tokio::spawn(run(state.clone()));
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=old.txt; filename*=UTF-8''%E6%96%87%E6%9B%B8.txt\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    for _ in 0..2 {
+        let (mut stream, _) = receive(&listener).await?;
+        stream.write_all(OK).await?;
+    }
+    let first = status(&state, 1, "Complete").await?;
+    let second = status(&state, 2, "Complete").await?;
+    ensure!(first.name == "文書 (1).txt" && second.name == user_name);
+    let first_path = default.join(&first.name);
+    let second_path = custom.join(user_name);
+    ensure!(std::fs::read(&old)? == b"original");
+    ensure!(std::fs::read(&first_path)? == b"hello" && std::fs::read(&second_path)? == b"hello");
+    // Assert the exact OS requests without launching external apps or changing the clipboard.
+    ensure!(management::external(&state, 1, "open")? == External::Open(first_path.clone()));
+    ensure!(management::external(&state, 2, "folder")? == External::Open(custom.clone()));
+    ensure!(management::external(&state, 1, "copy")? == External::Copy(link.clone()));
+    ensure!(handle(&state, "delete", json!({"id":1,"confirmed":false})).is_err());
+    ensure!(first_path.exists());
+    handle(&state, "delete", json!({"id":1,"confirmed":true}))?;
+    ensure!(!first_path.exists() && management::external(&state,1,"open").is_err());
+    handle(&state, "remove", json!([1,2]))?;
+    ensure!(jobs(&state.db.lock().unwrap())?.is_empty() && second_path.exists());
+
+    handle(&state, "add", add.clone())?;
+    let (mut failed, _) = receive(&listener).await?;
+    failed.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+    status(&state,3,"Failed").await?;
+    handle(&state,"retry",json!(3))?;
+    let (mut retry, _) = receive(&listener).await?;
+    retry.write_all(OK).await?;
+    status(&state,3,"Complete").await?;
+
+    handle(&state,"add",add.clone())?;
+    let (mut slow, _) = receive(&listener).await?;
+    slow.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").await?;
+    slow.write_all(&vec![7; 300_000]).await?;
+    let active = status(&state,4,"Downloading").await?;
+    let part = active.partial(&state.folder);
+    while !part.exists() || part.metadata()?.len() == 0 {
+        sleep(Duration::from_millis(15)).await;
+    }
+    handle(&state,"add",json!({"url":link,"at":now()+500}))?;
+    handle(&state,"cancel",json!([4,5]))?;
+    status(&state,4,"Cancelled").await?;
+    status(&state,5,"Cancelled").await?;
+    ensure!(!part.exists());
+    let count:i64 = state.db.lock().unwrap().query_row(
+        "SELECT count(*) FROM segments WHERE job=4", [], |r|r.get(0)
+    )?;
+    ensure!(count == 0);
+    handle(&state,"remove",json!([4,5]))?;
+    ensure!(jobs(&state.db.lock().unwrap())?.len() == 1);
+    runner.abort();
+    let _ = runner.await;
+    Ok("Unicode names, overrides, folder persistence, collisions, delete confirmation, retry, bulk pause/resume/cancel/remove and partial cleanup passed; open/folder/copy targets checked without OS side effects")
 }

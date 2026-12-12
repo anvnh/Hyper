@@ -44,23 +44,32 @@ pub(super) fn enqueue(
     queue: &str,
     review: bool,
 ) -> R<()> {
+    enqueue_to(db, url, at, queue, review, "", None)
+}
+
+pub(super) fn enqueue_to(
+    db: &mut Connection, url: &str, at: u64, queue: &str, review: bool,
+    rename: &str, directory: Option<PathBuf>,
+) -> R<()> {
     anyhow::ensure!(valid(url), "Enter an HTTP or HTTPS link");
     let tx = db.transaction()?;
     tx.execute("INSERT INTO jobs(data) VALUES('')", [])?;
     let id = tx.last_insert_rowid();
     let raw = reqwest::Url::parse(url)?;
-    let name: String = raw.path_segments()
-        .and_then(|mut x| x.next_back())
-        .unwrap_or("")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || "._- ".contains(*c))
-        .take(130)
-        .collect();
-    let name = name.trim_matches([' ', '.']);
+    let directory = directory.or(management::default_folder(&tx)?);
+    let custom_name = !rename.trim().is_empty();
+    let name = if custom_name {
+        management::filename(rename)?
+    } else {
+        let tail = raw.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
+        management::filename(&percent_encoding::percent_decode_str(tail).decode_utf8_lossy())
+            .unwrap_or_else(|_| "download".into())
+    };
+    let partial_key = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
     let job = Job {
         id,
         url: url.into(),
-        name: format!("{}-{}", id, if name.is_empty() { "download" } else { name }),
+        name, directory, custom_name, partial_key,
         status: if review { "Review" } else { "Queued" }.into(),
         at,
         queue: queue.into(),
@@ -80,6 +89,7 @@ pub(super) fn database(path: PathBuf) -> R<Connection> {
              job INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
              digest TEXT, PRIMARY KEY(job,start)
          );
+         CREATE TABLE IF NOT EXISTS destination(id INTEGER PRIMARY KEY, path TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS engine(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,data TEXT);
          CREATE TABLE IF NOT EXISTS prefs(rate INTEGER);
