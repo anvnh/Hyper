@@ -6,8 +6,11 @@ mod ipc;
 mod network;
 mod publish;
 mod management;
+mod bridge;
+mod registration;
+mod vault;
 use database::*;
-use ipc::native;
+
 use scheduler::run;
 use tokio_util::sync::CancellationToken;
 mod settings;
@@ -30,6 +33,8 @@ use serde_json::{Value,json};
 struct Job {
     id: i64,
     url: String,
+    #[serde(default)] original: String,
+    #[serde(default)] meta: bridge::Metadata,
     name: String,
     #[serde(default)] directory: Option<PathBuf>,
     #[serde(default)] custom_name: bool,
@@ -74,6 +79,8 @@ impl Meter {
 
 struct Worker {
     app: Shared,
+    url: String,
+    metadata: bridge::Metadata,
     meter: Meter,
     bytes: AtomicU64,
     client: reqwest::Client,
@@ -89,6 +96,7 @@ struct App {
     folder: PathBuf,
     rate: AtomicU64,
     shot: Option<PathBuf>,
+    native_status: Mutex<String>,
     config: Mutex<(Settings,reqwest::Client)>,
     active: Mutex<HashMap<i64,std::sync::Weak<Worker>>>,
     origins: Mutex<HashMap<String, Arc<network::Origin>>>,
@@ -101,6 +109,7 @@ impl App {
         management::recover_cleanup(&db, &folder)?;
         Ok(Arc::new(Self {
             db:Mutex::new(db),folder,rate:AtomicU64::new(rate),shot,
+            native_status: Mutex::new("Registration not checked".into()),
             config:Mutex::new((cfg,cfg.client()?)),active:Mutex::default(),
             origins:Mutex::default(),wake:Default::default(),clock:Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now()))
         }))
@@ -108,7 +117,7 @@ impl App {
 
     fn start(self:&Arc<Self>,j:&Job,client:reqwest::Client) -> Arc<Worker> {
         let worker=Arc::new(Worker {
-            app:self.clone(),meter:Meter::default(),bytes:AtomicU64::new(j.done),client,
+            url:j.url.clone(),metadata:j.meta.clone(),app:self.clone(),meter:Meter::default(),bytes:AtomicU64::new(j.done),client,
             cancel:CancellationToken::new(),
             single:false.into()
         });
@@ -131,7 +140,13 @@ fn main(){
  let dir=PathBuf::from(std::env::var_os(if cfg!(windows){"LOCALAPPDATA"}else{"HOME"}).unwrap()).join(".brook");
  std::fs::create_dir_all(&dir).unwrap();
  let db=database(if shot.is_some(){":memory:".into()}else{dir.join("history.sqlite")}).unwrap();
- if args.iter().any(|x|x.starts_with("chrome-extension://")||x=="brook@local.download"||x.ends_with("dev.brook.json")){native(db).unwrap();return}
+ if registration::caller(&args) {
+     let running=std::fs::OpenOptions::new().write(true).open(dir.join("running.lock"))
+         .is_ok_and(|f|fs2::FileExt::try_lock_exclusive(&f).is_err_and(|e|e.kind()==std::io::ErrorKind::WouldBlock || e.raw_os_error()==Some(33)));
+     let _=bridge::frame(&mut {db},std::io::stdin().lock(),std::io::stdout().lock(),running);
+     return;
+ }
+ if args.len()>1 && shot.is_none() && (args[1].starts_with("chrome-extension:") || args[1].ends_with(".json")) {return;}
  let _guard=if shot.is_none(){
  let f=std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("running.lock")).unwrap();
  if fs2::FileExt::try_lock_exclusive(&f).is_err(){return}
@@ -160,6 +175,8 @@ fn main(){
  let s=App::new(db,folder,rate,shot)?;
  app.manage(s.clone());
  if !capture{
+ s.db.lock().unwrap().execute("INSERT OR REPLACE INTO browser_info VALUES('folder',?)",[s.folder.to_string_lossy().as_ref()])?;
+ *s.native_status.lock().unwrap()=registration::install(&dir.join("hosts")).unwrap_or_else(|_|"Registration unavailable".into());
  tauri::async_runtime::spawn(run(s));
  let menu=tauri::menu::MenuBuilder::new(app).text("show","Open Hyper").text("quit","Quit").build()?;
  let icon=tauri::include_image!("icons/32x32.png");

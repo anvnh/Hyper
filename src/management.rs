@@ -124,6 +124,7 @@ fn cleanup(db: &Connection, root: &Path, mut job: Job) -> R<()> {
         job.done = 0;
         job.digest.clear();
         job.status = "Cancelled".into();
+        job.meta = bridge::Metadata::default();
         save(&tx, &job)?;
     }
     tx.commit()?;
@@ -152,7 +153,7 @@ pub fn joined(s: &App, id: i64) -> R<()> {
     s.active.lock().unwrap().remove(&id);
     if let Some(job) = db.query_row("SELECT data FROM jobs WHERE id=?", [id],
         |r| r.get::<_,String>(0)).optional()? {
-        finish_cleanup(&db, &s.folder, serde_json::from_str(&job)?)?;
+        finish_cleanup(&db, &s.folder, vault::decode(&db, &job)?)?;
     }
     Ok(())
 }

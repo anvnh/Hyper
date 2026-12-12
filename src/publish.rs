@@ -57,6 +57,8 @@ pub fn finish(w: &Worker, job: &mut Job, part: &Path) -> R<()> {
     job.status = "Finalizing".into();
     w.checkpoint(job)?;
     if present {
+        #[cfg(windows)]
+        mark_internet(part)?;
         let original = job.name.clone();
         let mut candidate = dest.clone();
         for i in 1.. {
@@ -72,6 +74,7 @@ pub fn finish(w: &Worker, job: &mut Job, part: &Path) -> R<()> {
             }
         }
     }
+    job.meta=bridge::Metadata::default();
     job.status = "Complete".into();
     let mut db = w.db.lock().unwrap();
     let tx = db.transaction()?;
@@ -79,5 +82,18 @@ pub fn finish(w: &Worker, job: &mut Job, part: &Path) -> R<()> {
     save(&tx, job)?;
     tx.execute("DELETE FROM segments WHERE job=?", [job.id])?;
     tx.commit()?;
+    Ok(())
+}
+
+
+#[cfg(windows)]
+pub fn mark_internet(path: &Path) -> R<()> {
+    use std::io::Write;
+    let mut stream=path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let mut zone=File::create(stream).map_err(|_|anyhow::anyhow!(
+        "Cannot apply the Windows internet safety label. Choose a destination supporting NTFS streams."))?;
+    zone.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
+    zone.sync_all()?;
     Ok(())
 }

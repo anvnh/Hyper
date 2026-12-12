@@ -271,7 +271,7 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
                 loop {
                     let chunk = tokio::select! {
                         _ = w.cancel.cancelled() => bail!("Stopped"),
-                        data = r.chunk() => data?,
+                        data = r.chunk() => data.map_err(reqwest::Error::without_url)?,
                     };
                     let Some(chunk) = chunk else {break};
                     received += chunk.len();

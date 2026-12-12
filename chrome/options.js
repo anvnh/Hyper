@@ -1,0 +1,19 @@
+const api=globalThis.browser||chrome
+const el=id=>document.getElementById(id)
+const fields=['enabled','bypass','sites','include','exclude']
+async function check(){
+ const r=await api.runtime.sendMessage({op:'status'}).catch(()=>({}))
+ el('status').textContent=!r.ok?'Not connected · open Hyper to register the host':r.running?'Connected · Hyper is running':'Host installed · Hyper is closed'
+ el('status').classList.toggle('warning',!r.ok)
+}
+api.storage.local.get(fields).then(settings=>{
+ for(const k of fields){const e=el(k);if(e.type==='checkbox')e.checked=!!settings[k];else e.value=settings[k]||''}
+})
+el('check').onclick=check
+el('save').onclick=async()=>{
+ const values={}
+ for(const k of fields){const e=el(k);values[k]=e.type==='checkbox'?e.checked:e.value.trim()}
+ await api.storage.local.set(values)
+ el('notice').textContent='Rules saved'
+}
+check()

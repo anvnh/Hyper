@@ -130,8 +130,9 @@ pub async fn exercise() -> R<String> {
         #[cfg(any(not(debug_assertions), test))]
         let crash = "subprocess check runs in debug desktop capture";
         let times = benchmark().await?;
+        let bridge_report = browser_check().await?;
         let management = management_check().await?;
-        Ok(format!("8 MiB loopback ms {times:?}; {message}; {policy}; {limits}; {integrity}; {checkpoint}; {crash}; {management}"))
+        Ok(format!("8 MiB loopback ms {times:?}; {message}; {policy}; {limits}; {integrity}; {checkpoint}; {crash}; {management}; {bridge_report}"))
     }).await?
 }
 
@@ -593,4 +594,136 @@ async fn management_check() -> R<&'static str> {
     runner.abort();
     let _ = runner.await;
     Ok("Unicode names, overrides, folder persistence, collisions, delete confirmation, retry, bulk pause/resume/cancel/remove and partial cleanup passed; open/folder/copy targets checked without OS side effects")
+}
+
+
+#[cfg(not(test))]
+async fn pipe_check() -> R<()> {
+    use std::process::Stdio;
+    let root = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let ticket="c".repeat(32);
+    for (args,message) in [
+        (vec![registration::chrome_origin()?],json!({"op":"ping"})),
+        (vec!["dev.hyper.json".into(),"brook@local.download".into()],json!({"op":"ping"})),
+        (vec![registration::chrome_origin()?],json!({"op":"prepare","token":ticket,"url":"https://example.invalid/file","name":"file","size":10,"meta":{}})),
+        (vec![registration::chrome_origin()?],json!({"op":"commit","token":ticket,"later":true})),
+    ] {
+        let mut process = tokio::process::Command::new(std::env::current_exe()?)
+            .args(args)
+            .env(if cfg!(windows) {"LOCALAPPDATA"} else {"HOME"},root.path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let mut input=process.stdin.take().unwrap();
+        let data=serde_json::to_vec(&message)?;
+        input.write_all(&(data.len() as u32).to_ne_bytes()).await?;
+        input.write_all(&data).await?;
+        drop(input);
+        let result=timeout(Duration::from_secs(4), process.wait_with_output()).await??;
+        ensure!(result.status.success() && result.stdout.len()>4,"Missing native pipe response");
+        let n=u32::from_ne_bytes(result.stdout[..4].try_into()?) as usize;
+        ensure!(n==result.stdout.len()-4);
+        let response:Value=serde_json::from_slice(&result.stdout[4..])?;
+        ensure!(response["ok"]==true);
+        if message["op"]=="prepare" {
+            ensure!(response["accepted"]==true && response["token"]==ticket);
+        } else {
+            ensure!(response["running"]==false);
+        }
+    }
+    let db=database(root.path().join(".brook/history.sqlite"))?;
+    ensure!(jobs(&db)?.len()==1 && read(&db,1)?.status=="Paused");
+    Ok(())
+}
+
+async fn browser_check() -> R<&'static str> {
+    registration::verify()?;
+    #[cfg(not(test))]
+    pipe_check().await?;
+    let folder=tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"),"/target"))?;
+    let root=folder.path();
+    std::fs::create_dir(root.join("Hyper"))?;
+    let state=open(root)?;
+    let ticket="ticket=isolated-test-only";
+    let request=json!({
+        "op":"prepare","token":"a".repeat(32),"url":"https://download.invalid/a?signature=private",
+        "name":"test.bin","size":5,"meta":{"cookie":ticket,"authorized":true,
+          "referer":"https://download.invalid/origin?secret=hidden"}
+    });
+    {
+        let mut db=state.db.lock().unwrap();
+        let submit=|db:&mut Connection, msg:&Value|bridge::request(db,msg.to_string().as_bytes(),false);
+        ensure!(submit(&mut db,&request)?["accepted"]==true);
+        ensure!(submit(&mut db,&request)?["accepted"]==true);
+        let mut duplicate=request.clone();
+        duplicate["token"]=json!("b".repeat(32));
+        ensure!(submit(&mut db,&duplicate)?["duplicate"]==true && jobs(&db)?.len()==1);
+        for meta in [json!({"authorization":"x"}),json!({"cookie":ticket}),
+                     json!({"language":"abc\r\nX-test: test"}),json!({"referer":"https://other.invalid/"})] {
+            duplicate["meta"]=meta;
+            ensure!(submit(&mut db,&duplicate).is_err());
+        }
+        let row:String=db.query_row("SELECT data FROM jobs WHERE id=1",[],|r|r.get(0))?;
+        ensure!(!row.contains(ticket) && !row.contains("signature") && !row.contains("download.invalid"));
+        let saved=read(&db,1)?;
+        ensure!(saved.status=="Review" && saved.meta.cookie==ticket && !saved.meta.referer.contains('?'));
+        ensure!(bridge::frame(&mut db, &65537u32.to_ne_bytes()[..],Vec::new(),false).is_err());
+        let later=json!({"op":"commit","token":"a".repeat(32),"later":true});
+        submit(&mut db,&later)?;
+        ensure!(read(&db,1)?.status=="Paused");
+    }
+    let view=ipc::handle(&state,"list",Value::Null)?.to_string();
+    ensure!(!view.contains(ticket)&&!view.contains("signature="));
+    // A synthetic cookie on a loopback worker tests actual header transport without browser credentials.
+    let first=TcpListener::bind("127.0.0.1:0").await?;
+    let other=TcpListener::bind("127.0.0.1:0").await?;
+    let local=format!("http://{}/authorized",first.local_addr()?);
+    let final_url=format!("http://{}/safe",other.local_addr()?);
+    let mut fake=read(&state.db.lock().unwrap(),1)?;
+    fake.url=local.clone();
+    let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
+    let w=state.start(&fake,client);
+    let transport=tokio::spawn(async move {
+        let (r,_)=network::get(&w,&local,None,"").await?;
+        anyhow::ensure!(r.bytes().await?.as_ref()==b"hello");
+        Ok::<_,anyhow::Error>(())
+    });
+    let (mut from,headers)=receive(&first).await?;
+    ensure!(headers.contains(ticket)&&headers.contains("referer: https://download.invalid/origin"));
+    from.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+    let (mut to,headers)=receive(&other).await?;
+    ensure!(!headers.contains("cookie:")&&!headers.contains("referer:"));
+    to.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello").await?;
+    transport.await??;
+    state.active.lock().unwrap().remove(&1);
+    let mut expired=read(&state.db.lock().unwrap(),1)?;
+    expired.status="Failed · HTTP 403".into();
+    expired.resource=expired.url.clone();
+    expired.tag="\"old\"".into();
+    expired.done=5;
+    std::fs::write(expired.partial(&state.folder),b"wrong")?;
+    {
+        let db=state.db.lock().unwrap();
+        save(&db,&expired)?;
+        db.execute("INSERT INTO segments VALUES(1,0,5,?)",[digest(b"wrong")])?;
+    }
+    let new_url=format!("{final_url}?signature=new");
+    ipc::handle(&state,"refresh",json!({"id":1,"url":new_url,"meta":{"accept":"application/octet-stream"}}))?;
+    let refreshed=read(&state.db.lock().unwrap(),1)?;
+    ensure!(refreshed.original==expired.url && refreshed.meta.cookie.is_empty());
+    ipc::handle(&state,"resume",json!(1))?;
+    let runner=tokio::spawn(run(state.clone()));
+    let (mut probe,request)=receive(&other).await?;
+    ensure!(request.contains("signature=new") && !request.contains("cookie:"));
+    probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nETag: \"old\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\nh").await?;
+    let (mut segment,request)=receive(&other).await?;
+    ensure!(request.contains("range: bytes=0-4"));
+    segment.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\nETag: \"old\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await?;
+    let done=status(&state,1,"Complete").await?;
+    ensure!(done.digest==digest(b"hello"));
+    #[cfg(windows)] {
+        let mut zone=done.destination(&state.folder)?.into_os_string();
+        zone.push(":Zone.Identifier");
+        ensure!(std::fs::read_to_string(zone)?.contains("ZoneId=3"));
+    }
+    runner.abort();
+    Ok("native manifests, duplicate/invalid requests, encryption, synthetic authorization, redirect isolation and expired link replacement passed")
 }

@@ -1,1 +1,37 @@
-{"manifest_version":3,"name":"Send to Hyper","version":"1.0","permissions":["contextMenus","nativeMessaging"],"background":{"scripts":["menu.js"]},"browser_specific_settings":{"gecko":{"id":"brook@local.download"}}}
+{
+  "manifest_version": 3,
+  "name": "Hyper Download Manager",
+  "version": "2.0.0",
+  "description": "Review downloads in Hyper or keep them in your browser.",
+  "permissions": [
+    "nativeMessaging",
+    "downloads",
+    "contextMenus",
+    "storage",
+    "alarms"
+  ],
+  "action": {
+    "default_popup": "options.html",
+    "default_title": "Hyper connection and rules"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "background": {
+    "scripts": [
+      "menu.js"
+    ]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "brook@local.download",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  }
+}

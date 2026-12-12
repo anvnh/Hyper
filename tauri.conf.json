@@ -41,7 +41,10 @@
       "icons/256x256.png"
     ],
     "resources": [
-      "icons/ATTRIBUTION.txt"
+      "icons/ATTRIBUTION.txt",
+      "chrome/*",
+      "firefox/*",
+      "BROWSERS.md"
     ],
     "windows": {
       "nsis": {

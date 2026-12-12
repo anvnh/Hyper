@@ -50,6 +50,7 @@ type Options = {
   read: number;
 };
 type Model = {
+  nativeStatus?: string;
   settings?: Options;
   speeds: Record<number, number>;
   jobs: Job[];
@@ -209,12 +210,14 @@ function Confirm({
   );
 }
 function Preferences({
+  nativeStatus,
   initial,
   folder,
   close,
   save,
   error,
 }: {
+  nativeStatus?: string;
   initial: Options;
   folder: string;
   close: () => void;
@@ -271,6 +274,10 @@ function Preferences({
         <p className="text-xs text-slate-500">
           Changes apply when a download starts or resumes.
         </p>
+        <p className="text-xs text-teal-700">
+          Browser integration · {nativeStatus || "Checking host registration…"}
+          <span className="block text-slate-500">Use the extension toolbar to check the connection and set interception rules.</span>
+        </p>
         <div>
           <div className="text-sm mb-1">Default download folder</div>
           <Directory value={directory} change={choose} placeholder={folder} />
@@ -309,7 +316,29 @@ function Preferences({
     </dialog>
   );
 }
+function RefreshLink({job,close,save,error}:{job:Job,close:()=>void,save:(arg:unknown)=>Promise<boolean>,error:string}){
+  const ref=React.useRef<HTMLDialogElement>(null)
+  const [url,change]=useState(""),[referer,source]=useState(""),[cookie,secret]=useState(""),[authorized,authorize]=useState(false)
+  useEffect(()=>{ref.current?.showModal()},[])
+  return <dialog ref={ref} onCancel={close} className="w-[470px] max-h-[90vh] rounded-2xl p-6 shadow-xl backdrop:bg-slate-900/30">
+    <form className="space-y-3" autoComplete="off" onSubmit={async e=>{
+      e.preventDefault()
+      if(await save({id:job.id,url,meta:{referer,authorized,cookie:authorized?cookie:""}}))close()
+    }}>
+      <h2 className="text-xl font-semibold">Refresh download link</h2>
+      <p className="break-all text-sm">{job.name} · {job.url}</p>
+      <label className="block">New download URL<input className="w-full mt-1" type="password" autoComplete="new-password" required value={url} onChange={e=>change(e.target.value)}/></label>
+      <label className="block">Same-origin referrer (optional)<input className="w-full mt-1" type="url" value={referer} onChange={e=>source(e.target.value)}/></label>
+      <label className="block text-sm"><input type="checkbox" checked={authorized} onChange={e=>{authorize(e.target.checked);secret("")}}/> Authorize one download cookie for this HTTPS link for up to one hour</label>
+      {authorized&&<input className="w-full" placeholder="download_ticket=value" autoComplete="new-password" type="password" required value={cookie} onChange={e=>secret(e.target.value)}/>}
+      <p className="text-xs text-slate-600">Replaces previous request details. Use only a download-specific ticket. Hyper checks the file version on resume and restarts if it cannot verify the saved parts.</p>
+      {error&&<p role="alert" className="text-red-700">{error}</p>}
+      <div className="flex gap-2 justify-end"><Button type="button" variant="outline" onClick={close}>Cancel</Button><Button type="submit">Save as paused</Button></div>
+    </form>
+  </dialog>
+}
 function App() {
+  const [refresh,editLink]=useState<Job|null>(null);
   const [expanded, expand] = useState(false);
   const [rename, setRename] = useState(""),
     [directory, setDirectory] = useState("");
@@ -432,6 +461,7 @@ function App() {
     popup(null);
     if (!list.length) return;
     const one = list[0];
+    if(op==="refresh"){warn("");editLink(one);return}
     if (op === "delete") {
       ask(one);
       return;
@@ -473,6 +503,7 @@ function App() {
       <>
         {single && option("open", "Open file", (j) => j.status === "Complete")}
         {single && option("folder", "Open containing folder", () => true)}
+        {single && option("refresh", "Refresh download link…", j=>canResume(j)||j.status.startsWith("Failed"))}
         {single && option("copy", "Copy download URL", () => true)}
         {option("pause", "Pause", canPause)}
         {option("resume", "Resume", canResume)}
@@ -503,6 +534,7 @@ function App() {
   }
   return (
     <div className="flex min-h-screen">
+      {refresh&&<RefreshLink job={refresh} error={error} save={arg=>call("refresh",arg)} close={()=>{editLink(null);warn("")}}/>}
       {confirm && (
         <Confirm
           job={confirm}
@@ -539,6 +571,7 @@ function App() {
       )}
       {preferences && data.settings && (
         <Preferences
+          nativeStatus={data.nativeStatus}
           initial={data.settings}
           folder={data.folder}
           error={error}
@@ -626,7 +659,7 @@ function App() {
             </Button>
           </div>
         ))}
-        <div className="mt-auto pt-4">
+        <div className="mt-auto pt-3">
           <Button
             variant="ghost"
             className="w-full justify-start gap-2 mb-3 px-0"

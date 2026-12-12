@@ -1,1 +1,25 @@
-{"manifest_version":3,"name":"Send to Hyper","version":"1.0","permissions":["contextMenus","nativeMessaging"],"background":{"service_worker":"menu.js"}}
+{
+  "manifest_version": 3,
+  "name": "Hyper Download Manager",
+  "version": "2.0.0",
+  "description": "Review downloads in Hyper or keep them in your browser.",
+  "permissions": [
+    "nativeMessaging",
+    "downloads",
+    "contextMenus",
+    "storage",
+    "alarms"
+  ],
+  "action": {
+    "default_popup": "options.html",
+    "default_title": "Hyper connection and rules"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "background": {
+    "service_worker": "menu.js"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwozzgW3O4qmz6d/WdQ9AItDbDPw/h5nDLwCUDy842k5JDsBNj6q8QsV97pviX8VRKsC8RrUbHJ6e/7M/XFBzsCDTe3B2h7zYwasr+Kk+H+n4urIp9MMJFbjNODmKZf67/kXL/vI6M6SyZhz2kZhHpaFpRqkN9cNlVTN2rRsQkxU8DyZMPy9+XsFApvrjd0M/Qa29z445leDZ0HDrMnz97j33XS915Mvz7EMQQ010VxCMSlfHiEoaOuDhC2hdCgEldAIZ+wl3qCNmF4WQNApkCcFWZX4eHIX0T4u1pFCp8dpTITU6Rsr0xN8ohn24t4FcdvBegzzNbmPaVywvFS8UvwIDAQAB"
+}

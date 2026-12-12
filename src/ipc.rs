@@ -19,6 +19,7 @@ fn ids(arg: &Value) -> R<Vec<i64>> {
 
 pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
     match op {
+        "refresh" => bridge::refresh(s,arg)?,
         "add" => {
             let path = arg["directory"].as_str().unwrap_or("").trim();
             let directory = if path.is_empty() { None } else { Some(management::directory(path)?) };
@@ -110,6 +111,12 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
     {
         let active = s.active.lock().unwrap();
         for job in &mut list {
+            job.url = reqwest::Url::parse(&job.url).map(|u|u.origin().ascii_serialization()).unwrap_or_default();
+            job.original.clear();
+            job.resource.clear();
+            job.meta=bridge::Metadata::default();
+            job.partial_key.clear();
+            job.tag.clear();
             job.directory.get_or_insert_with(|| s.folder.clone());
             if job.status == "Downloading" {
                 if let Some(w) = active.get(&job.id).and_then(|weak| weak.upgrade()) {
@@ -120,6 +127,7 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
         }
     }
     Ok(json!({
+        "nativeStatus": s.native_status.lock().unwrap().clone(),
         "settings": s.config.lock().unwrap().0,
         "speeds": speeds,
         "jobs": list,
@@ -129,20 +137,3 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
     }))
 }
 
-pub(super) fn native(mut db: Connection) -> R<()> {
-    use std::io::{Read, Write};
-    let mut input = std::io::stdin().lock();
-    let mut len = [0; 4];
-    input.read_exact(&mut len)?;
-    let n = u32::from_ne_bytes(len);
-    anyhow::ensure!(n <= 65536, "Native message too large");
-    let mut data = vec![0; n as usize];
-    input.read_exact(&mut data)?;
-    let msg: Value = serde_json::from_slice(&data)?;
-    enqueue(&mut db, msg["url"].as_str().unwrap_or(""), 0, "Browser", true)?;
-    let reply = br#"{"ok":true}"#;
-    let mut out = std::io::stdout().lock();
-    out.write_all(&(reply.len() as u32).to_ne_bytes())?;
-    out.write_all(reply)?;
-    Ok(())
-}

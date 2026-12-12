@@ -99,10 +99,23 @@ pub async fn get(w: &Worker, raw: &str, range: Option<(u64,u64)>, tag: &str)
     -> R<(Response, Permit)>
 {
     let mut url = Url::parse(raw)?;
+    let mut include_meta = url == Url::parse(&w.url)?;
     for _ in 0..=10 {
         ensure!(valid(url.as_str()), "Invalid redirect");
         let permit = acquire(w, &url).await;
         let mut req = w.client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
+        if include_meta {
+            let meta=&w.metadata;
+            if !meta.referer.is_empty() {req=req.header(REFERER,&meta.referer);}
+            if !meta.accept.is_empty() {req=req.header(ACCEPT,&meta.accept);}
+            if !meta.language.is_empty() {req=req.header(ACCEPT_LANGUAGE,&meta.language);}
+            if !meta.cookie.is_empty() {
+                ensure!(meta.authorized && meta.expires>now(), "Download authorization expired. Refresh the link.");
+                let mut secret=HeaderValue::from_str(&meta.cookie)?;
+                secret.set_sensitive(true);
+                req=req.header(COOKIE,secret);
+            }
+        }
         if let Some((start,end)) = range {
             req = req.header(RANGE, format!("bytes={start}-{end}"));
             if !tag.is_empty() {
@@ -117,6 +130,7 @@ pub async fn get(w: &Worker, raw: &str, range: Option<(u64,u64)>, tag: &str)
             let next = url.join(r.headers().get(LOCATION)
                 .ok_or_else(|| anyhow::anyhow!("Missing redirect location"))?.to_str()?)?;
             ensure!(url.scheme() != "https" || next.scheme() == "https", "Insecure redirect");
+            include_meta = false;
             url = next;
             drop(r);
             drop(permit);

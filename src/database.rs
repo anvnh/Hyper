@@ -14,7 +14,7 @@ pub(super) fn jobs(db: &Connection) -> R<Vec<Job>> {
     let mut q = db.prepare("SELECT data FROM jobs ORDER BY id")?;
     let mut out = vec![];
     for row in q.query_map([], |r| r.get::<_, String>(0))? {
-        out.push(serde_json::from_str(&row?)?);
+        out.push(vault::decode(db, &row?)?);
     }
     Ok(out)
 }
@@ -22,7 +22,7 @@ pub(super) fn jobs(db: &Connection) -> R<Vec<Job>> {
 pub(super) fn save(db: &Connection, j: &Job) -> R<()> {
     let n = db.execute(
         "UPDATE jobs SET data=?1 WHERE id=?2",
-        rusqlite::params![serde_json::to_string(j)?, j.id],
+        rusqlite::params![vault::encode(db,j)?, j.id],
     )?;
     anyhow::ensure!(n == 1, "Missing download record");
     Ok(())
@@ -51,8 +51,14 @@ pub(super) fn enqueue_to(
     db: &mut Connection, url: &str, at: u64, queue: &str, review: bool,
     rename: &str, directory: Option<PathBuf>,
 ) -> R<()> {
-    anyhow::ensure!(valid(url), "Enter an HTTP or HTTPS link");
     let tx = db.transaction()?;
+    insert(&tx, url, at, queue, review, rename, directory)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn insert(tx: &Connection, url:&str, at:u64, queue:&str, review:bool, rename:&str, directory:Option<PathBuf>) -> R<i64> {
+    anyhow::ensure!(valid(url), "Enter an HTTP or HTTPS link");
     tx.execute("INSERT INTO jobs(data) VALUES('')", [])?;
     let id = tx.last_insert_rowid();
     let raw = reqwest::Url::parse(url)?;
@@ -75,9 +81,8 @@ pub(super) fn enqueue_to(
         queue: queue.into(),
         ..Default::default()
     };
-    save(&tx, &job)?;
-    tx.commit()?;
-    Ok(())
+    save(tx, &job)?;
+    Ok(id)
 }
 
 pub(super) fn database(path: PathBuf) -> R<Connection> {
@@ -85,6 +90,9 @@ pub(super) fn database(path: PathBuf) -> R<Connection> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(
         "PRAGMA synchronous=FULL;
+         PRAGMA secure_delete=ON;
+         CREATE TABLE IF NOT EXISTS browser_info(key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE IF NOT EXISTS handoffs(token TEXT PRIMARY KEY, job INTEGER UNIQUE, created INTEGER);
          CREATE TABLE IF NOT EXISTS segments(
              job INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
              digest TEXT, PRIMARY KEY(job,start)
@@ -92,15 +100,22 @@ pub(super) fn database(path: PathBuf) -> R<Connection> {
          CREATE TABLE IF NOT EXISTS destination(id INTEGER PRIMARY KEY, path TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS engine(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,data TEXT);
+         CREATE TRIGGER IF NOT EXISTS remove_handoff AFTER DELETE ON jobs
+             BEGIN DELETE FROM handoffs WHERE job=OLD.id; END;
          CREATE TABLE IF NOT EXISTS prefs(rate INTEGER);
          INSERT INTO prefs SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM prefs);",
     )?;
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE data NOT LIKE 'h1:%')", [], |r| r.get::<_,bool>(0))? {
+        let tx = db.unchecked_transaction()?;
+        for job in jobs(&tx)? { save(&tx, &job)?; }
+        tx.commit()?;
+    }
     Ok(db)
 }
 
 pub(super) fn read(db: &Connection, id: i64) -> R<Job> {
     let data: String = db.query_row("SELECT data FROM jobs WHERE id=?", [id], |row| row.get(0))?;
-    Ok(serde_json::from_str(&data)?)
+    vault::decode(db,&data)
 }
 
 impl App {

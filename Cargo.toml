@@ -34,6 +34,7 @@ same-file="1"
 percent-encoding="2"
 open="5"
 rfd="0.15"
+chacha20poly1305 = "0.10"
 httpdate="1"
 tempfile="3"
 
@@ -43,3 +44,7 @@ debug = false
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = {version="1",features=["fs"]}
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version="0.59", features=["Win32_Security_Cryptography","Win32_Foundation"] }
