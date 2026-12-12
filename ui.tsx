@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { action } from "./api";
+import { useHistory } from "./hooks";
+import type { Job, Menu } from "./types";
+import { Directory, Preferences, Confirm, RefreshLink } from "./dialogs";
+import { TransferRow } from "./TransferRow";
+import { speedText, busy, canPause, canResume, canCancel, tabs } from "./utils";
 import {
   Download,
   Inbox,
@@ -20,323 +25,11 @@ import {
   ChevronDown,
   AlertCircle,
   ListOrdered,
-  MoreHorizontal,
-  RotateCw,
-  Loader2,
 } from "lucide-react";
 import { Button } from "./button";
 // @ts-ignore CSS is loaded by the bundler; TypeScript has no declaration for it.
 import "./style.css";
 const hyperIcon = new URL("./icons/hyper.svg", import.meta.url).href;
-type Job = {
-  directory: string;
-  id: number;
-  url: string;
-  name: string;
-  status: string;
-  done: number;
-  size: number;
-  queue: string;
-  at: number;
-};
-type Options = {
-  origin: number;
-  connections: number;
-  maximum: number;
-  concurrent: number;
-  retries: number;
-  backoff: number;
-  connect: number;
-  read: number;
-};
-type Model = {
-  nativeStatus?: string;
-  settings?: Options;
-  speeds: Record<number, number>;
-  jobs: Job[];
-  rate: number;
-  folder: string;
-  shot: boolean;
-};
-const speedText = (n: number) =>
-  n >= 2 ** 30
-    ? (n / 2 ** 30).toFixed(2) + " GB/s"
-    : n >= 2 ** 20
-      ? (n / 2 ** 20).toFixed(2) + " MB/s"
-      : (n / 1024).toFixed(1) + " KB/s";
-function eta(seconds: number) {
-  const n = Math.ceil(seconds);
-  if (n < 60) return n + "s";
-  if (n < 3600) return Math.floor(n / 60) + "m " + (n % 60) + "s";
-  return Math.floor(n / 3600) + "h " + Math.floor((n % 3600) / 60) + "m";
-}
-const fmt = (n: number) =>
-  n >= 2 ** 30
-    ? (n / 2 ** 30).toFixed(2) + " GB"
-    : n >= 1048576
-      ? (n / 1048576).toFixed(1) + " MB"
-      : n >= 1024
-        ? (n / 1024).toFixed(1) + " KB"
-        : n + " B";
-const tabs = [
-  "All downloads",
-  "Active",
-  "Scheduled",
-  "Paused",
-  "Completed",
-  "Failed",
-  "Queued",
-];
-const match = (j: Job, i: number) =>
-  [
-    true,
-    ["Downloading", "Finalizing"].includes(j.status),
-    j.status === "Queued" && j.at > Date.now() / 1000,
-    ["Paused", "Held"].includes(j.status),
-    j.status === "Complete",
-    j.status.startsWith("Failed"),
-    j.status === "Queued" && j.at <= Date.now() / 1000,
-  ][i];
-let shooting = false;
-function Directory({
-  value,
-  change,
-  placeholder,
-}: {
-  value: string;
-  change: (v: string) => void;
-  placeholder: string;
-}) {
-  const [error, fail] = useState("");
-  return (
-    <div className="min-w-0">
-      <div className="flex items-center gap-2">
-        <input
-          aria-label="Destination folder"
-          className="w-full text-sm"
-          value={value}
-          placeholder={placeholder}
-          onChange={(e) => change(e.target.value)}
-        />
-        <Button
-          type="button"
-          variant="outline"
-          className="px-3"
-          title="Choose folder"
-          onClick={async () => {
-            try {
-              const folder = await invoke<string | null>("choose_directory");
-              if (folder) change(folder);
-              fail("");
-            } catch (e) {
-              fail(String(e));
-            }
-          }}
-        >
-          <Folder />
-        </Button>
-      </div>
-      {error && <p className="text-red-700">{error}</p>}
-    </div>
-  );
-}
-const busy = (j: Job) =>
-  ["Finalizing", "Removing", "Cancelling"].includes(j.status);
-const canPause = (j: Job) => ["Downloading", "Queued"].includes(j.status);
-const canResume = (j: Job) => ["Paused", "Held", "Review"].includes(j.status);
-const canCancel = (j: Job) =>
-  !busy(j) && !["Complete", "Deleted", "Cancelled"].includes(j.status);
-function explain(status: string) {
-  const message = status.replace(/^Failed · /, "");
-  const detail: Record<string, string> = {
-    "401": "Sign in or request a new link",
-    "403": "Access denied or link expired",
-    "404": "File not found",
-    "410": "File no longer available",
-    "429": "Too many requests. Retry later",
-    "503": "Server temporarily unavailable",
-  };
-  const code = message.match(/^HTTP (\d+)/)?.[1];
-  if (code && detail[code]) return detail[code] + " (" + code + ")";
-  if (/timed out|timeout/i.test(message))
-    return "Connection timed out. Check your network and retry.";
-  if (/error sending request/.test(message))
-    return "Could not reach the server. Check the link and your connection.";
-  return message;
-}
-type Menu = { x: number; y: number; id: number };
-function Confirm({
-  job,
-  accept,
-  close,
-}: {
-  job: Job;
-  accept: () => Promise<void>;
-  close: () => void;
-}) {
-  const ref = React.useRef<HTMLDialogElement>(null);
-  const [pending, setPending] = useState(false);
-  useEffect(() => {
-    ref.current?.showModal();
-  }, []);
-  return (
-    <dialog
-      ref={ref}
-      onCancel={close}
-      className="w-[430px] rounded-xl p-6 shadow-xl backdrop:bg-slate-900/30"
-    >
-      <h2 className="font-semibold text-lg">Permanently delete this file?</h2>
-      <p className="my-3 font-medium break-all">{job.name}</p>
-      <p className="break-all text-slate-600 text-sm">{job.directory}</p>
-      <p className="my-3 text-slate-600 text-sm">
-        This cannot be undone. The history entry will stay in Hyper.
-      </p>
-      <div className="flex justify-end gap-2">
-        <Button variant="outline" disabled={pending} onClick={close}>
-          Keep file
-        </Button>
-        <Button
-          disabled={pending}
-          className="bg-red-700 hover:bg-red-800"
-          onClick={async () => {
-            setPending(true);
-            await accept();
-          }}
-        >
-          Delete file
-        </Button>
-      </div>
-    </dialog>
-  );
-}
-function Preferences({
-  nativeStatus,
-  initial,
-  folder,
-  close,
-  save,
-  error,
-}: {
-  nativeStatus?: string;
-  initial: Options;
-  folder: string;
-  close: () => void;
-  save: (o: Options & { directory: string }) => Promise<boolean>;
-  error: string;
-}) {
-  const [directory, choose] = useState(folder);
-  const [draft, edit] = useState(initial);
-  const dialog = React.useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    dialog.current?.showModal();
-  }, []);
-  function field(key: keyof Options, title: string, min: number, max: number) {
-    return (
-      <label className="flex items-center justify-between gap-3 text-sm">
-        {title}
-        <input
-          className="w-20 py-1.5 text-right tabular-nums"
-          type="number"
-          required
-          min={min}
-          max={max}
-          step="1"
-          value={Number.isNaN(draft[key]) ? "" : draft[key]}
-          onChange={(e) => edit({ ...draft, [key]: e.target.valueAsNumber })}
-        />
-      </label>
-    );
-  }
-  const waits = Array.from(
-    { length: Math.min(5, draft.retries || 0) },
-    (_, i) => draft.backoff * 2 ** i,
-  );
-  return (
-    <dialog
-      ref={dialog}
-      onCancel={close}
-      aria-label="Download settings"
-      className="w-[460px] max-h-[92vh] rounded-2xl p-0 text-slate-800 shadow-xl backdrop:bg-slate-900/30"
-    >
-      <form
-        className="p-6 space-y-3"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          if (await save({ ...draft, directory })) close();
-        }}
-      >
-        <div className="flex justify-between items-center">
-          <h2 className="font-semibold text-xl">Download settings</h2>
-          <button type="button" aria-label="Close" onClick={close}>
-            <X />
-          </button>
-        </div>
-        <p className="text-xs text-slate-500">
-          Changes apply when a download starts or resumes.
-        </p>
-        <p className="text-xs text-teal-700">
-          Browser integration · {nativeStatus || "Checking host registration…"}
-          <span className="block text-slate-500">Use the extension toolbar to check the connection and set interception rules.</span>
-        </p>
-        <div>
-          <div className="text-sm mb-1">Default download folder</div>
-          <Directory value={directory} change={choose} placeholder={folder} />
-        </div>
-        {field("connections", "Connections per file", 1, draft.maximum || 32)}
-        {field("maximum", "Connection ceiling per file (up to 32)", 1, 32)}
-        {field("origin", "Connections per origin (up to 32)", 1, 32)}
-        {field("concurrent", "Simultaneous downloads", 1, 32)}
-        <div className="border-t pt-3">
-          {field("retries", "Retry attempts (0–5)", 0, 5)}
-        </div>
-        {field("backoff", "First retry delay (seconds)", 1, 60)}
-        <p className="text-xs text-teal-700">
-          {waits.length
-            ? "Retry delays in seconds · " + waits.join(" → ")
-            : "Automatic retries off"}
-        </p>
-        {field("connect", "Connection timeout (seconds)", 1, 3600)}
-        {field("read", "Read timeout (seconds)", 1, 3600)}
-        <p className="text-xs text-slate-500">
-          Hyper respects longer server delays and uses fewer connections after
-          errors.
-        </p>
-        {error && (
-          <p role="alert" className="text-sm text-red-700">
-            {error}
-          </p>
-        )}
-        <div className="flex justify-end gap-2 pt-2">
-          <Button type="button" variant="outline" onClick={close}>
-            Cancel
-          </Button>
-          <Button type="submit">Save settings</Button>
-        </div>
-      </form>
-    </dialog>
-  );
-}
-function RefreshLink({job,close,save,error}:{job:Job,close:()=>void,save:(arg:unknown)=>Promise<boolean>,error:string}){
-  const ref=React.useRef<HTMLDialogElement>(null)
-  const [url,change]=useState(""),[referer,source]=useState(""),[cookie,secret]=useState(""),[authorized,authorize]=useState(false)
-  useEffect(()=>{ref.current?.showModal()},[])
-  return <dialog ref={ref} onCancel={close} className="w-[470px] max-h-[90vh] rounded-2xl p-6 shadow-xl backdrop:bg-slate-900/30">
-    <form className="space-y-3" autoComplete="off" onSubmit={async e=>{
-      e.preventDefault()
-      if(await save({id:job.id,url,meta:{referer,authorized,cookie:authorized?cookie:""}}))close()
-    }}>
-      <h2 className="text-xl font-semibold">Refresh download link</h2>
-      <p className="break-all text-sm">{job.name} · {job.url}</p>
-      <label className="block">New download URL<input className="w-full mt-1" type="password" autoComplete="new-password" required value={url} onChange={e=>change(e.target.value)}/></label>
-      <label className="block">Same-origin referrer (optional)<input className="w-full mt-1" type="url" value={referer} onChange={e=>source(e.target.value)}/></label>
-      <label className="block text-sm"><input type="checkbox" checked={authorized} onChange={e=>{authorize(e.target.checked);secret("")}}/> Authorize one download cookie for this HTTPS link for up to one hour</label>
-      {authorized&&<input className="w-full" placeholder="download_ticket=value" autoComplete="new-password" type="password" required value={cookie} onChange={e=>secret(e.target.value)}/>}
-      <p className="text-xs text-slate-600">Replaces previous request details. Use only a download-specific ticket. Hyper checks the file version on resume and restarts if it cannot verify the saved parts.</p>
-      {error&&<p role="alert" className="text-red-700">{error}</p>}
-      <div className="flex gap-2 justify-end"><Button type="button" variant="outline" onClick={close}>Cancel</Button><Button type="submit">Save as paused</Button></div>
-    </form>
-  </dialog>
-}
 function App() {
   const [refresh,editLink]=useState<Job|null>(null);
   const [expanded, expand] = useState(false);
@@ -368,96 +61,38 @@ function App() {
     }
   }, [notice]);
   const [preferences, showPreferences] = useState(false);
-  const [data, set] = useState<Model>({
-      speeds: {},
-      jobs: [],
-      folder: "",
-      rate: 0,
-      shot: false,
-    }),
-    [tab, select] = useState(0),
+  const [tab, select] = useState(0),
     [url, link] = useState(""),
     [query, search] = useState(""),
     [at, date] = useState(""),
     [queue, group] = useState("Main"),
     [error, warn] = useState(""),
     [clip, monitor] = useState(false);
-  async function call(op = "list", arg: unknown = null) {
-    try {
-      if (op !== "list") warn("");
-      const d = await invoke<Model>("action", { op, arg });
-      set(d);
-      if (d.shot && !shooting) {
-        shooting = true;
-        const { default: snap } = await import("html2canvas");
-        for (let i = 0; i < 120; i++)
-          await new Promise<void>((r) => setTimeout(r, 16));
-        const canvas = await snap(document.body, {
-          scale: 1,
-          onclone(doc) {
-            doc
-              .querySelectorAll<HTMLInputElement>("input:not([type=checkbox])")
-              .forEach((input: HTMLInputElement) => {
-                const rect = input.getBoundingClientRect();
-                const label = doc.createElement("div");
-                label.className = input.className;
-                label.style.cssText =
-                  "display:flex;align-items:center;padding:0 10px;border:1px solid #dae4e8;border-radius:8px;width:" +
-                  rect.width +
-                  "px;height:" +
-                  rect.height +
-                  "px;color:#526676";
-                label.textContent =
-                  input.value || input.placeholder || "Choose date and time";
-                input.replaceWith(label);
-              });
-          },
-        });
-        await invoke("action", {
-          op: "shot",
-          arg: canvas.toDataURL().split(",")[1],
-        });
-      }
-      return true;
-    } catch (e) {
-      warn(String(e));
-      return false;
-    }
-  }
-  useEffect(() => {
-    call();
-    let id = setInterval(() => {
-      if (!shooting) call();
-    }, 800);
-    return () => clearInterval(id);
-  }, []);
+  const { data, call, navigate } = useHistory(tab, query, warn);
+  useEffect(() => { navigate(0); mark([]); }, [tab, query, navigate]);
   useEffect(() => {
     if (!clip) return;
     let prev = "";
     const id = setInterval(async () => {
       try {
-        let x = await invoke<string>("action", { op: "clip", arg: null });
+        let x = await action<string>("clip");
         if (x && x !== prev) link((old) => old || x);
         prev = x;
       } catch {}
     }, 1600);
     return () => clearInterval(id);
   }, [clip]);
-  const rows = data.jobs.filter(
-    (j) =>
-      match(j, tab) &&
-      (j.name + " " + j.queue).toLowerCase().includes(query.toLowerCase()),
-  );
+  const rows = data.jobs;
   const chosen = rows.filter((j) => selected.includes(j.id));
   const focus = menu && rows.find((j) => j.id === menu.id);
   const groupMenu = focus && chosen.length > 1 && selected.includes(focus.id);
   const all = rows.length > 0 && chosen.length === rows.length;
-  function toggle(id: number) {
+  const toggle = React.useCallback((id: number) => {
     mark((ids) =>
       ids.includes(id) ? ids.filter((v) => v !== id) : [...ids, id],
     );
-  }
-  async function act(op: string, list: Job[]) {
+  }, []);
+  const act = React.useCallback(async (op: string, list: Job[]) => {
     popup(null);
     if (!list.length) return;
     const one = list[0];
@@ -474,7 +109,7 @@ function App() {
       if (op === "remove") tell("Removed from history. Completed files kept.");
       if (list.length > 1 || op === "remove") mark([]);
     }
-  }
+  }, [call]);
   function actions(list: Job[], compact = false) {
     const single = !compact && list.length === 1;
     function option(
@@ -622,15 +257,13 @@ function App() {
               <Icon />
               {x}
               <span className="ml-auto text-xs">
-                {data.jobs.filter((j) => match(j, i)).length}
+                {data.counts[i] ?? 0}
               </span>
             </Button>
           );
         })}
         <small className="mt-3 px-3 font-bold tracking-widest">QUEUES</small>
-        {Array.from(
-          new Set(data.jobs.filter(canCancel).map((j) => j.queue)),
-        ).map((q) => (
+        {data.queues.map((q) => (
           <div key={q} className="flex items-center">
             <button
               className="flex-1 truncate text-left pl-3"
@@ -801,7 +434,12 @@ function App() {
           {error && <p className="text-red-700 mt-3">{error}</p>}
         </form>
         <div className="flex items-center justify-between mb-3">
-          <h2 className="font-semibold text-base">Transfers · {rows.length}</h2>
+          <h2 className="font-semibold text-base">Transfers · {data.total}</h2>
+          {data.pages > 1 && <div className="flex items-center gap-2 text-xs">
+            <Button variant="ghost" disabled={!data.page} onClick={() => { mark([]); navigate(data.page - 1); }}>Previous</Button>
+            {data.page + 1} / {data.pages}
+            <Button variant="ghost" disabled={data.page + 1 >= data.pages} onClick={() => { mark([]); navigate(data.page + 1); }}>Next</Button>
+          </div>}
           <label className="flex items-center gap-2">
             <Search />
             <input
@@ -852,176 +490,10 @@ function App() {
               </small>
             </div>
           )}
-          {rows.map((j) => {
-            const finalizing = j.status === "Finalizing",
-              active = j.status === "Downloading",
-              complete = j.status === "Complete";
-            const failed = j.status.startsWith("Failed"),
-              paused = ["Paused", "Held"].includes(j.status);
-            const scheduled = match(j, 2),
-              running = active || j.status === "Queued";
-            const label = complete
-              ? "Completed"
-              : failed
-                ? "Failed"
-                : paused
-                  ? "Paused"
-                  : scheduled
-                    ? "Scheduled"
-                    : j.status;
-            const color = complete
-              ? "text-green-700"
-              : failed
-                ? "text-red-700"
-                : paused
-                  ? "text-amber-700"
-                  : active || finalizing
-                    ? "text-teal-700"
-                    : "text-slate-500";
-            const fill = complete
-              ? "bg-green-600"
-              : failed
-                ? "bg-red-600"
-                : paused
-                  ? "bg-amber-500"
-                  : active || finalizing
-                    ? "bg-teal-600"
-                    : "bg-slate-300";
-            const percent =
-              complete || finalizing || j.status === "Deleted"
-                ? 100
-                : j.size
-                  ? Math.min(99, Math.floor((100 * j.done) / j.size))
-                  : null;
-            const rate = data.speeds[j.id] || 0;
-            return (
-              <div
-                key={j.id}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  popup({ x: e.clientX, y: e.clientY, id: j.id });
-                }}
-                onClick={(e) => {
-                  if (!(e.target as Element).closest("button,input"))
-                    toggle(j.id);
-                }}
-                className={
-                  "flex items-center border-b last:border-0 p-5 " +
-                  (selected.includes(j.id) ? "bg-teal-50" : "hover:bg-slate-50")
-                }
-              >
-                <input
-                  aria-label={"Select " + j.name}
-                  type="checkbox"
-                  className="mr-3 accent-teal-700"
-                  checked={selected.includes(j.id)}
-                  onChange={() => toggle(j.id)}
-                />
-                <div className="min-w-0 flex-1 pr-4">
-                  <div className="truncate font-semibold" title={j.url}>
-                    {j.name}
-                  </div>
-                  <div className="flex items-center flex-wrap gap-1 mt-1 text-xs">
-                    <span
-                      title={j.status}
-                      className={
-                        "inline-flex gap-1 items-center font-semibold " + color
-                      }
-                    >
-                      {finalizing && (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      )}
-                      {complete && <CheckCircle2 className="w-4 h-4" />}
-                      {label}
-                    </span>
-                    <span className="truncate text-slate-500">· {j.queue}</span>
-                  </div>
-                  {j.status === "Review" && (
-                    <div className="truncate text-teal-700" title={j.url}>
-                      {new URL(j.url).hostname}
-                    </div>
-                  )}
-                  {scheduled && (
-                    <small>{new Date(j.at * 1000).toLocaleString()}</small>
-                  )}
-                  {failed && (
-                    <div
-                      className="text-xs break-words text-red-700"
-                      title={j.status}
-                    >
-                      {explain(j.status)}
-                    </div>
-                  )}
-                </div>
-                <div className="w-[46%] text-xs tabular-nums">
-                  <div className="flex justify-between gap-1 flex-wrap">
-                    <span className="text-slate-600">
-                      {fmt(j.done)} / {j.size || complete ? fmt(j.size) : "—"}
-                    </span>
-                    <strong className={color}>
-                      {percent === null ? "—" : percent + "%"}
-                    </strong>
-                  </div>
-                  <div
-                    role="progressbar"
-                    aria-label={j.name}
-                    aria-valuenow={percent ?? undefined}
-                    className="h-1.5 overflow-hidden rounded bg-slate-100 mt-2"
-                  >
-                    <div
-                      className={"h-full rounded " + fill}
-                      style={{ width: (percent ?? 0) + "%" }}
-                    />
-                  </div>
-                  {active && (
-                    <div className="mt-2 flex flex-wrap justify-between gap-1">
-                      <span className="font-medium text-teal-700">
-                        {speedText(rate)}
-                      </span>
-                      <span className="text-slate-500">
-                        ETA{" "}
-                        {rate > 0 && j.size > j.done
-                          ? eta((j.size - j.done) / rate)
-                          : "—"}
-                      </span>
-                    </div>
-                  )}
-                </div>
-                <div className="w-20 flex justify-end gap-1">
-                  {(running || canResume(j) || failed) && (
-                    <Button
-                      variant="outline"
-                      className="w-8 h-8 p-0"
-                      title={failed ? "Retry" : running ? "Pause" : "Resume"}
-                      onClick={() =>
-                        act(failed ? "retry" : running ? "pause" : "resume", [
-                          j,
-                        ])
-                      }
-                    >
-                      {failed ? <RotateCw /> : running ? <Pause /> : <Play />}
-                    </Button>
-                  )}
-                  <Button
-                    variant="ghost"
-                    className="w-8 h-8 p-0"
-                    title="Download actions"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      popup({
-                        x: rect.right - 240,
-                        y: rect.bottom + 4,
-                        id: j.id,
-                      });
-                    }}
-                  >
-                    <MoreHorizontal />
-                  </Button>
-                </div>
-              </div>
-            );
-          })}
+          {rows.map(j => (
+            <TransferRow key={j.id} j={j} rate={data.speeds[j.id] || 0}
+              selected={selected.includes(j.id)} toggle={toggle} popup={popup} act={act} />
+          ))}
         </section>
         <small className="flex items-center gap-2 mt-4">
           <Folder />
@@ -1032,3 +504,4 @@ function App() {
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);
+

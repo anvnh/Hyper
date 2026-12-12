@@ -132,7 +132,7 @@ fn cleanup(db: &Connection, root: &Path, mut job: Job) -> R<()> {
 }
 
 pub fn recover_cleanup(db: &Connection, root: &Path) -> R<()> {
-    for job in jobs(db)? {
+    for job in selected(db,"WHERE state IN ('Cancelling','Removing')")? {
         if matches!(job.status.as_str(), "Cancelling" | "Removing") {
             finish_cleanup(db, root, job)?;
         }

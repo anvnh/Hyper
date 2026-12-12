@@ -80,7 +80,7 @@ fn icons() {
 fn main() {
     for path in [
         "browser-test.cjs", "chrome/menu.js", "firefox/menu.js", "chrome/manifest.json", "firefox/manifest.json",
-        "ui.tsx",
+        "ui.tsx", "hooks.ts", "dialogs.tsx", "TransferRow.tsx", "utils.ts", "types.ts", "api.ts",
         "style.css",
         "button.tsx",
         "frontend/desktop.html",

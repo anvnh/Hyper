@@ -45,13 +45,38 @@ impl Metadata {
 #[serde(tag="op",rename_all="lowercase",deny_unknown_fields)]
 enum Message {
     Ping {},
-    Prepare { token:String, url:String, name:String, size:Option<u64>, meta:Metadata },
+    Probe {url:String, size:u64, etag:String},
+    Prepare { token:String, url:String, name:String, size:Option<u64>, meta:Metadata, etag:Option<String> },
     Commit { token:String, later:bool },
     Abort { token:String },
 }
 
 fn token_ok(t:&str) -> bool {
     t.len()==32 && t.bytes().all(|b|b.is_ascii_hexdigit())
+}
+
+// Check the same anonymous representation without a redirect or a session.
+// Never hold the SQLite write lock over a network round trip.
+pub(super) async fn verify(url:&str,size:u64,etag:&str)->R<()> {
+    use reqwest::header::*;
+    let parsed = reqwest::Url::parse(url)?;
+    ensure!(valid(url) && url.len()<=16384 && parsed.query().is_none() && parsed.fragment().is_none());
+    ensure!(size>0 && size<=i64::MAX as u64 && (3..=258).contains(&etag.len()));
+    ensure!(etag.starts_with('"') && etag.ends_with('"') && etag[1..etag.len()-1].bytes().all(|b| b==33 || (35..127).contains(&b)));
+    let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5)).build()?;
+    let mut r=client.get(parsed).header(ACCEPT_ENCODING,"identity").header(RANGE,"bytes=0-0")
+        .header(IF_MATCH,etag).send().await.map_err(reqwest::Error::without_url)?;
+    ensure!(engine::strong(&r)==Some(etag) && r.headers().get(CONTENT_ENCODING).is_none_or(|v|v=="identity"));
+    ensure!(!r.headers().contains_key(SET_COOKIE));
+    if r.status()==206 {
+        ensure!(engine::check(&r,0,1,size));
+        ensure!(r.chunk().await?.is_some_and(|b| b.len()==1) && r.chunk().await?.is_none());
+    } else {
+        ensure!(r.status()==200 && r.content_length()==Some(size) && !r.headers().contains_key(CONTENT_RANGE));
+        ensure!(r.chunk().await?.is_some_and(|b|!b.is_empty()));
+    }
+    Ok(())
 }
 
 pub fn request(db:&mut Connection, raw:&[u8], running:bool) -> R<Value> {
@@ -61,35 +86,46 @@ pub fn request(db:&mut Connection, raw:&[u8], running:bool) -> R<Value> {
     if let Some(url)=value.get("url").and_then(Value::as_str).filter(|_|value.as_object().is_some_and(|m|m.len()==1)) {
         Metadata::default().checked(url)?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !jobs(&tx)?.iter().any(|j|j.url==url && !terminal(j)) {
+        if !selected(&tx,"WHERE state NOT IN ('Complete','Cancelled','Deleted','Failed')")?.iter().any(|j|j.url==url && !terminal(j)) {
             insert(&tx,url,0,"Browser",true,"",None)?;
         }
         tx.commit()?;
         return Ok(json!({"ok":true}));
     }
     let message:Message=serde_json::from_slice(raw)?;
+    match &message {
+        Message::Probe{url,size,etag} | Message::Prepare{url,size:Some(size),etag:Some(etag),..} => {
+            let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            rt.block_on(verify(url,*size,etag))?;
+        }
+        Message::Prepare{etag:Some(_),..}=>anyhow::bail!("Missing transfer length"),
+        _=>{}
+    }
     let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let answer=match message {
+        Message::Probe{..}=>json!({"ok":true,"verified":true}),
         Message::Ping{} => {
             let folder=management::default_folder(&tx)?.or_else(||tx.query_row(
                 "SELECT value FROM browser_info WHERE key='folder'",[],|r|r.get::<_,String>(0)).ok().map(PathBuf::from));
             json!({"ok":true,"version":1,"running":running,"folder":folder})
         }
-        Message::Prepare{token,url,name,size,meta} => {
+        Message::Prepare{token,url,name,size,meta,etag} => {
             ensure!(token_ok(&token) && size.unwrap_or(0)<=i64::MAX as u64, "Invalid request");
             let meta=meta.checked(&url)?;
+            if etag.is_some(){ensure!(meta.cookie.is_empty() && meta.referer.is_empty());}
             let existing=tx.query_row("SELECT job FROM handoffs WHERE token=?",[&token],|r|r.get::<_,i64>(0)).optional()?;
             if let Some(id)=existing {
                 let j=read(&tx,id)?;
                 ensure!(j.url==url && j.status=="Review","Stale handoff");
                 json!({"ok":true,"accepted":true,"token":token})
-            } else if jobs(&tx)?.iter().any(|j| j.url==url && matches!(j.status.as_str(),"Downloading"|"Queued") && j.name==name && meta.cookie.is_empty() && j.meta.cookie.is_empty()) {
+            } else if selected(&tx,"WHERE state NOT IN ('Complete','Cancelled','Deleted','Failed')")?.iter().any(|j| j.url==url && matches!(j.status.as_str(),"Downloading"|"Queued") && j.name==name && j.expected==etag && (etag.is_none() || Some(j.size)==size) && meta.cookie.is_empty() && j.meta.cookie.is_empty()) {
                 json!({"ok":true,"accepted":true,"existing":true,"token":token})
-            } else if jobs(&tx)?.iter().any(|j|!terminal(j) && (j.url==url || j.original==url)) {
+            } else if selected(&tx,"WHERE state NOT IN ('Complete','Cancelled','Deleted','Failed')")?.iter().any(|j|!terminal(j) && (j.url==url || j.original==url)) {
                 json!({"ok":false,"duplicate":true})
             } else {
                 let id=insert(&tx,&url,0,"Browser",true,&name,None)?;
                 let mut job=read(&tx,id)?;
+                job.expected=etag;
                 job.meta=meta;
                 job.size=size.unwrap_or_default();
                 save(&tx,&job)?;
@@ -133,8 +169,9 @@ pub fn refresh(s:&App, arg:Value) -> R<()> {
     let mut j=read(&db,id)?;
     ensure!((matches!(j.status.as_str(),"Paused"|"Held"|"Review") || j.status.starts_with("Failed"))
         && !s.active.lock().unwrap().contains_key(&id) && j.digest.is_empty(),"Pause the download and wait for it to stop first");
-    ensure!(!jobs(&db)?.iter().any(|other|other.id!=id && !terminal(other) && other.url==url),"Link already in queue");
+    ensure!(!selected(&db,"WHERE state NOT IN ('Complete','Cancelled','Deleted','Failed')")?.iter().any(|other|other.id!=id && !terminal(other) && other.url==url),"Link already in queue");
     if j.original.is_empty() {j.original=j.url.clone();}
+    j.expected=None;
     j.url=url.to_owned();
     j.meta=meta;
     j.status="Paused".into();

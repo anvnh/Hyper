@@ -3,6 +3,7 @@ mod engine;
 mod database;
 mod scheduler;
 mod ipc;
+mod history;
 mod network;
 mod publish;
 mod management;
@@ -18,6 +19,8 @@ use settings::Settings;
 use std::collections::HashMap;
 #[cfg(any(test, debug_assertions))]
 mod smoke;
+#[cfg(any(debug_assertions,test))]
+mod metrics;
 
 use std::{
     path::PathBuf,
@@ -33,6 +36,7 @@ use serde_json::{Value,json};
 struct Job {
     id: i64,
     url: String,
+    #[serde(default)] expected: Option<String>,
     #[serde(default)] original: String,
     #[serde(default)] meta: bridge::Metadata,
     name: String,
@@ -96,6 +100,9 @@ struct App {
     folder: PathBuf,
     rate: AtomicU64,
     shot: Option<PathBuf>,
+    reader: Option<Mutex<Connection>>,
+    cache: Mutex<history::Cache>,
+    events: Mutex<Option<tauri::ipc::Channel<Value>>>,
     native_status: Mutex<String>,
     config: Mutex<(Settings,reqwest::Client)>,
     active: Mutex<HashMap<i64,std::sync::Weak<Worker>>>,
@@ -107,8 +114,19 @@ impl App {
     fn new(db:Connection,folder:PathBuf,rate:u64,shot:Option<PathBuf>) -> R<Shared> {
         let cfg = Settings::load(&db)?;
         management::recover_cleanup(&db, &folder)?;
+        // A separate snapshot keeps a history search from holding the writer mutex.
+        // Fall back to the original connection for memory databases and non-WAL volumes.
+        let reader = db.path().filter(|p| !p.is_empty()).and_then(|path| {
+            let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)).ok()?;
+            if !mode.eq_ignore_ascii_case("wal") { return None; }
+            let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+            conn.busy_timeout(Duration::from_secs(5)).ok()?;
+            Some(Mutex::new(conn))
+        });
         Ok(Arc::new(Self {
+            reader,
             db:Mutex::new(db),folder,rate:AtomicU64::new(rate),shot,
+            events: Mutex::default(), cache: Mutex::default(),
             native_status: Mutex::new("Registration not checked".into()),
             config:Mutex::new((cfg,cfg.client()?)),active:Mutex::default(),
             origins:Mutex::default(),wake:Default::default(),clock:Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now()))
@@ -130,6 +148,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 fn main(){
+ #[cfg(debug_assertions)] let startup=std::time::Instant::now();
  let args:Vec<_>=std::env::args().collect();
  #[cfg(debug_assertions)]
  if args.get(1).map(String::as_str) == Some("--test-interrupted-transfer") {
@@ -152,7 +171,7 @@ fn main(){
  if fs2::FileExt::try_lock_exclusive(&f).is_err(){return}
  Some(f)
  }else{None};
- tauri::Builder::default().invoke_handler(tauri::generate_handler![ipc::action,ipc::choose_directory]).setup(move|app|{
+ tauri::Builder::default().invoke_handler(tauri::generate_handler![ipc::subscribe,ipc::action,ipc::choose_directory]).setup(move|app|{
  let win=app.get_webview_window("main").unwrap();
  win.set_icon(tauri::include_image!("icons/128x128.png"))?;
  let folder=app.path().download_dir()?.join("Hyper");
@@ -160,6 +179,10 @@ fn main(){
  if capture{
  #[cfg(debug_assertions)]
  {
+     if args.iter().any(|a| a == "--benchmark") {
+         tauri::async_runtime::block_on(metrics::sample(startup.elapsed().as_millis()))?;
+     }
+     metrics::check_history()?;
      let report = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/transfer-check.txt");
      let result = tauri::async_runtime::block_on(smoke::exercise());
      std::fs::write(report, format!("embedded={} {result:?}", cfg!(feature="custom-protocol")))?;

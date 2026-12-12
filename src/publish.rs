@@ -11,6 +11,8 @@ pub fn hash(file: &mut File, start: u64, end: u64, mut whole: Option<&mut Sha256
     while left > 0 {
         let n = left.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..n])?;
+        #[cfg(any(debug_assertions,test))]
+        metrics::HASH_READ.fetch_add(n as u64,Relaxed);
         local.update(&buf[..n]);
         if let Some(total) = &mut whole { total.update(&buf[..n]); }
         left -= n as u64;
@@ -70,7 +72,10 @@ pub fn finish(w: &Worker, job: &mut Job, part: &Path) -> R<()> {
                     let db = w.db.lock().unwrap();
                     save(&db, job)?;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported || matches!(e.raw_os_error(), Some(38 | 95)) && cfg!(target_os="linux") => {
+                    anyhow::bail!("Destination does not support safe file publication. Partial file retained. Choose a filesystem with atomic no-replace rename.")
+                }
+                Err(e) => return Err(anyhow::anyhow!("Could not finalize download. Check destination permissions and retry. {e}")),
             }
         }
     }

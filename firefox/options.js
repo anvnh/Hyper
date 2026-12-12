@@ -13,6 +13,15 @@ el('check').onclick=check
 el('save').onclick=async()=>{
  const values={}
  for(const k of fields){const e=el(k);values[k]=e.type==='checkbox'?e.checked:e.value.trim()}
+ const grant={origins:['https://*/*','http://*/*']}
+ if(values.enabled && !await api.permissions.request(grant)){
+   el('notice').textContent='Site access is needed for automatic checks. Manual links still work.'
+   el('enabled').checked=false
+   values.enabled=false
+   await api.storage.local.set(values)
+   return
+ }
+ if(!values.enabled)await api.permissions.remove(grant)
  await api.storage.local.set(values)
  el('notice').textContent='Rules saved'
 }

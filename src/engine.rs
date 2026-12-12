@@ -17,14 +17,14 @@ fn segment(left: u64) -> u64 {
     (left / 8).clamp(1 << 20, 16 << 20).min(left)
 }
 
-fn strong(r: &Response) -> Option<&str> {
+pub(super) fn strong(r: &Response) -> Option<&str> {
     let value = r.headers().get(ETAG)?.to_str().ok()?;
     let body = value.strip_prefix('"')?.strip_suffix('"')?;
     (r.headers().get_all(ETAG).iter().count() == 1
         && body.bytes().all(|b| b == 33 || (35..=126).contains(&b))).then_some(value)
 }
 
-fn check(r: &Response, start: u64, end: u64, size: u64) -> bool {
+pub(super) fn check(r: &Response, start: u64, end: u64, size: u64) -> bool {
     let expected = format!("bytes {start}-{}/{size}", end - 1);
     r.status() == 206 && end <= size && start < end
         && r.headers().get_all(CONTENT_RANGE).iter().count() == 1
@@ -32,11 +32,20 @@ fn check(r: &Response, start: u64, end: u64, size: u64) -> bool {
         && r.content_length().is_none_or(|n| n == end - start)
 }
 
+fn space(path: &Path, needed: u64) -> R<()> {
+    let folder = path.parent().ok_or_else(|| anyhow::anyhow!("Missing destination"))?;
+    let free = fs2::available_space(folder)
+        .map_err(|_| anyhow::anyhow!("Cannot check available storage on this destination"))?;
+    ensure!(free >= needed, "Insufficient disk space. Need {needed} bytes, {free} available");
+    Ok(())
+}
+
+fn active(db: &Connection, id: i64) -> R<bool> {
+    Ok(db.query_row("SELECT state='Downloading' FROM jobs WHERE id=?", [id], |row| row.get(0))?)
+}
+
 fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Vec<Segment>> {
     let mut parts = vec![];
-    let available = fs2::available_space(j.folder(&w.folder))?;
-    let current = std::fs::metadata(path)?.len();
-    ensure!(j.size.saturating_sub(current) <= available, "Insufficient disk space");
     if reuse && std::fs::metadata(path)?.len() == j.size {
         let db = w.db.lock().unwrap();
         let mut query = db.prepare("SELECT start,end,digest FROM segments WHERE job=? ORDER BY start")?;
@@ -76,10 +85,12 @@ fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Ve
             }
         }
     }
+    // A pre-sized partial may contain sparse holes. Credit only verified ranges.
+    space(path, j.size.saturating_sub(j.done))?;
     {
         let mut db = w.db.lock().unwrap();
         let tx = db.transaction()?;
-        ensure!(read(&tx, j.id)?.status == "Downloading" && !w.cancel.is_cancelled(), "Stopped");
+        ensure!(active(&tx,j.id)? && !w.cancel.is_cancelled(), "Stopped");
         tx.execute("DELETE FROM segments WHERE job=?", [j.id])?;
         let mut insert = tx.prepare("INSERT INTO segments(job,start,end,digest) VALUES(?,?,?,?)")?;
         for p in &parts {
@@ -87,6 +98,8 @@ fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Ve
         }
         drop(insert);
         save(&tx, j)?;
+        // Publish the resolved name and size once, not on every segment.
+        tx.execute("UPDATE changes_ui SET epoch=epoch+1", [])?;
         tx.commit()?;
     }
     std::fs::OpenOptions::new().write(true).open(path)?.set_len(j.size)?;
@@ -97,7 +110,7 @@ fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Ve
 fn commit(w: &Worker, j: &mut Job, part: &Segment) -> R<()> {
     let mut db = w.db.lock().unwrap();
     let tx = db.transaction()?;
-    ensure!(read(&tx, j.id)?.status == "Downloading" && !w.cancel.is_cancelled(), "Stopped");
+    ensure!(active(&tx,j.id)? && !w.cancel.is_cancelled(), "Stopped");
     let changed = tx.execute(
         "UPDATE segments SET digest=? WHERE job=? AND start=? AND end=? AND digest IS NULL",
         rusqlite::params![part.digest, j.id, part.start, part.end],
@@ -144,7 +157,10 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
             ensure!(end.is_none_or(|limit| pos <= limit), "Oversized response");
             buffer.extend_from_slice(data);
             if buffer.len() >= BATCH {
+                if end.is_none() { space(part,buffer.len() as u64)?; }
                 file.write_all(&buffer).await?;
+                #[cfg(any(debug_assertions,test))]
+                metrics::WRITTEN.fetch_add(buffer.len() as u64,Relaxed);
                 file.flush().await?;
                 buffer.clear();
             }
@@ -156,7 +172,10 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
     if end.is_some_and(|limit| pos != limit) {
         return Err(Transient("Incomplete body".into()).into());
     }
+    if end.is_none() { space(part, buffer.len() as u64)?; }
     file.write_all(&buffer).await?;
+    #[cfg(any(debug_assertions,test))]
+    metrics::WRITTEN.fetch_add(buffer.len() as u64,Relaxed);
     file.flush().await?;
     file.sync_all().await?;
     permit.success();
@@ -229,6 +248,12 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
     let folder = j.folder(&w.folder).to_owned();
     ensure!(folder.is_dir(), "Download folder is missing or unavailable");
     let path = j.partial(&w.folder);
+    if !j.digest.is_empty() && !path.try_exists()? && !j.destination(&w.folder)?.try_exists()? {
+        // Neither side of the durable move remains. A fresh transfer is required.
+        j.digest.clear();
+        j.done = 0;
+        w.checkpoint(&j)?;
+    }
     if j.digest.is_empty() {
         if j.done > 0 && !path.try_exists()? && folder == w.folder && folder.ends_with("Hyper") {
             let old = w.folder.with_file_name("Brook").join(format!(".brook-{}.part", j.id));
@@ -248,6 +273,8 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
         } else {
             File::create_new(&path)?;
         }
+        #[cfg(windows)]
+        publish::mark_internet(&path)?;
         loop {
             let probe = !w.single.load(Relaxed);
             let (mut r, permit) = tokio::select! {
@@ -263,6 +290,11 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
             }
             let total = r.headers().get(CONTENT_RANGE).and_then(|h| h.to_str().ok())
                 .and_then(|h| h.rsplit('/').next()?.parse::<u64>().ok()).unwrap_or(0);
+            if let Some(expected) = j.expected.as_deref() {
+                ensure!(strong(&r) == Some(expected) && r.url().as_str() == reqwest::Url::parse(&j.url)?.as_str()
+                    && ((probe && check(&r,0,1,j.size)) || (r.status()==200 && r.content_length()==Some(j.size))),
+                    "The browser resource changed. Refresh the link before retrying.");
+            }
             if probe && check(&r, 0, 1, total) && strong(&r).is_some() {
                 ensure!(total <= i64::MAX as u64, "File exceeds supported offset range");
                 let tag = strong(&r).unwrap().to_owned();
@@ -304,8 +336,13 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
                 j.done = 0;
                 j.size = length.unwrap_or_default();
                 w.checkpoint(&j)?;
-                w.db.lock().unwrap().execute("DELETE FROM segments WHERE job=?", [j.id])?;
+                {
+                    let db = w.db.lock().unwrap();
+                    db.execute("DELETE FROM segments WHERE job=?", [j.id])?;
+                    db.execute("UPDATE changes_ui SET epoch=epoch+1", [])?;
+                }
                 File::create(&path)?;
+                if let Some(n) = length { space(&path,n)?; }
                 w.bytes.store(0, Relaxed);
                 let (n, hash) = stream(&w, &w.cancel, r, permit, &path, 0, length).await?;
                 j.done = n;

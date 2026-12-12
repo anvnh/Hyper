@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn recover(db: &Connection) -> R<()> {
-    for mut job in jobs(db)? {
+    for mut job in selected(db, "WHERE state IN ('Downloading','Finalizing')")? {
         if matches!(job.status.as_str(), "Downloading" | "Finalizing") {
             job.status = "Queued".into();
             save(db, &job)?;
@@ -10,8 +10,13 @@ pub(super) fn recover(db: &Connection) -> R<()> {
     Ok(())
 }
 
+#[cfg(any(debug_assertions,test))]
 pub(super) fn jobs(db: &Connection) -> R<Vec<Job>> {
-    let mut q = db.prepare("SELECT data FROM jobs ORDER BY id")?;
+    selected(db, "")
+}
+
+pub(super) fn selected(db: &Connection, condition: &str) -> R<Vec<Job>> {
+    let mut q = db.prepare_cached(&format!("SELECT data FROM jobs {condition} ORDER BY id"))?;
     let mut out = vec![];
     for row in q.query_map([], |r| r.get::<_, String>(0))? {
         out.push(vault::decode(db, &row?)?);
@@ -21,8 +26,8 @@ pub(super) fn jobs(db: &Connection) -> R<Vec<Job>> {
 
 pub(super) fn save(db: &Connection, j: &Job) -> R<()> {
     let n = db.execute(
-        "UPDATE jobs SET data=?1 WHERE id=?2",
-        rusqlite::params![vault::encode(db,j)?, j.id],
+        "UPDATE jobs SET data=?1,state=?3,due=?4,rev=rev+1 WHERE id=?2",
+        rusqlite::params![vault::encode(db,j)?, j.id, if j.status.starts_with("Failed") {"Failed"} else {&j.status}, j.at],
     )?;
     anyhow::ensure!(n == 1, "Missing download record");
     Ok(())
@@ -105,11 +110,24 @@ pub(super) fn database(path: PathBuf) -> R<Connection> {
          CREATE TABLE IF NOT EXISTS prefs(rate INTEGER);
          INSERT INTO prefs SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM prefs);",
     )?;
-    if db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE data NOT LIKE 'h1:%')", [], |r| r.get::<_,bool>(0))? {
-        let tx = db.unchecked_transaction()?;
-        for job in jobs(&tx)? { save(&tx, &job)?; }
-        tx.commit()?;
+    let tx = db.unchecked_transaction()?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='state')", [], |r| r.get::<_,bool>(0))? {
+        tx.execute_batch("ALTER TABLE jobs ADD COLUMN state TEXT;
+                          ALTER TABLE jobs ADD COLUMN due INTEGER;
+                          ALTER TABLE jobs ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;")?;
     }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS job_schedule ON jobs(state,due);
+        CREATE TABLE IF NOT EXISTS changes_ui(id INTEGER PRIMARY KEY,epoch INTEGER);
+        INSERT OR IGNORE INTO changes_ui VALUES(1,0);
+        CREATE TRIGGER IF NOT EXISTS job_change AFTER UPDATE ON jobs
+        WHEN OLD.state IS NOT NEW.state OR OLD.due IS NOT NEW.due
+        BEGIN UPDATE changes_ui SET epoch=epoch+1; END;
+        CREATE TRIGGER IF NOT EXISTS job_remove AFTER DELETE ON jobs
+        BEGIN UPDATE changes_ui SET epoch=epoch+1; END;")?;
+    for job in selected(&tx,"WHERE state IS NULL")? {
+        save(&tx,&job)?;
+    }
+    tx.commit()?;
     Ok(db)
 }
 
@@ -149,9 +167,9 @@ impl App {
 
     pub(super) fn checkpoint(&self, job: &Job) -> R<()> {
         let db = self.db.lock().unwrap();
-        let current = read(&db, job.id)?;
+        let current: String = db.query_row("SELECT state FROM jobs WHERE id=?", [job.id], |r| r.get(0))?;
         let expected = if job.status == "Complete" { "Finalizing" } else { "Downloading" };
-        anyhow::ensure!(current.status == expected, "Job no longer active");
+        anyhow::ensure!(current == expected, "Job no longer active");
         save(&db, job)
     }
 }

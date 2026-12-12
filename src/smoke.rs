@@ -636,6 +636,16 @@ async fn pipe_check() -> R<()> {
 
 async fn browser_check() -> R<&'static str> {
     registration::verify()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let site = format!("http://{}/test", listener.local_addr()?);
+    for (tag, expected) in [("v1",true),("v2",false)] {
+        let url = site.clone();
+        let check = tokio::spawn(async move { bridge::verify(&url,5,"\"v1\"").await });
+        let (mut socket, req) = timeout(Duration::from_secs(6),receive(&listener)).await??;
+        ensure!(req.contains("range: bytes=0-0") && req.contains("if-match:"));
+        socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nETag: \"{tag}\"\r\nContent-Length: 1\r\n\r\na").as_bytes()).await?;
+        ensure!(check.await?.is_ok() == expected);
+    }
     #[cfg(not(test))]
     pipe_check().await?;
     let folder=tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"),"/target"))?;

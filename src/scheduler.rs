@@ -5,7 +5,10 @@ use tokio::task::JoinSet;
 // A registry entry remains until the scheduler has joined its task.
 fn claim(s: &Shared, client: reqwest::Client) -> R<Option<(i64, Arc<Worker>)>> {
     let db = s.db.lock().unwrap();
-    for mut job in jobs(&db)? {
+    let mut q = db.prepare_cached("SELECT id FROM jobs WHERE state='Queued' AND due<=? ORDER BY id LIMIT 64")?;
+    let ids = q.query_map([now()], |r| r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
+    for id in ids {
+        let mut job = read(&db,id)?;
         if job.status != "Queued" || job.at > now()
             || s.active.lock().unwrap().contains_key(&job.id)
         {
@@ -41,6 +44,7 @@ async fn download(w: Arc<Worker>, id: i64, cfg: Settings) -> R<()> {
 }
 
 pub(super) async fn run(s: Shared) {
+    let mut watch = history::Watch::default();
     let mut tasks = JoinSet::new();
     let mut ids = HashMap::new();
     loop {
@@ -57,6 +61,9 @@ pub(super) async fn run(s: Shared) {
                     break;
                 }
             }
+        }
+        if watch.notify(&s).is_err() {
+            eprintln!("History notification unavailable");
         }
         tokio::select! {
             result = tasks.join_next_with_id(), if !tasks.is_empty() => {

@@ -33,7 +33,7 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
             s.wake.notify_one();
         }
         "hold" | "release" => {
-            let snapshot = jobs(&s.db.lock().unwrap())?;
+            let snapshot = selected(&s.db.lock().unwrap(), "WHERE state IN ('Held','Queued','Downloading')")?;
             for job in snapshot {
                 if Some(job.queue.as_str()) == arg.as_str() {
                     s.update(job.id, if op == "hold" { "Held" } else { "Release" })?;
@@ -100,40 +100,14 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
                 std::process::exit(0)
             }
         }
-        "list" => {}
+        "list" => return history::page(s,arg),
         _ => anyhow::bail!("Unknown action"),
     }
-    let (mut list, folder) = {
-        let db = s.db.lock().unwrap();
-        (jobs(&db)?, management::default_folder(&db)?.unwrap_or_else(|| s.folder.clone()))
-    };
-    let mut speeds = serde_json::Map::new();
-    {
-        let active = s.active.lock().unwrap();
-        for job in &mut list {
-            job.url = reqwest::Url::parse(&job.url).map(|u|u.origin().ascii_serialization()).unwrap_or_default();
-            job.original.clear();
-            job.resource.clear();
-            job.meta=bridge::Metadata::default();
-            job.partial_key.clear();
-            job.tag.clear();
-            job.directory.get_or_insert_with(|| s.folder.clone());
-            if job.status == "Downloading" {
-                if let Some(w) = active.get(&job.id).and_then(|weak| weak.upgrade()) {
-                    job.done = w.bytes.load(Relaxed);
-                    speeds.insert(job.id.to_string(), json!(w.meter.speed()));
-                }
-            }
-        }
-    }
-    Ok(json!({
-        "nativeStatus": s.native_status.lock().unwrap().clone(),
-        "settings": s.config.lock().unwrap().0,
-        "speeds": speeds,
-        "jobs": list,
-        "rate": s.rate.load(Relaxed),
-        "shot": s.shot.is_some(),
-        "folder": folder
-    }))
+    Ok(Value::Null)
 }
 
+#[tauri::command]
+pub(crate) fn subscribe(s: State<'_, Shared>, events: tauri::ipc::Channel<Value>) {
+    *s.events.lock().unwrap() = Some(events);
+    s.wake.notify_one();
+}

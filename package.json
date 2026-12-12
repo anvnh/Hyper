@@ -3,7 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "build": "node browser-test.cjs && vite build"
+    "build": "npm run test:browser && vite build",
+    "test:browser": "node browser-test.cjs"
   },
   "dependencies": {
     "react": "18",
