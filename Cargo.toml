@@ -1,0 +1,36 @@
+[package]
+name="hyper-desktop"
+version="0.1.0"
+edition="2021"
+default-run="hyper-desktop"
+description="Hyper download manager"
+
+[[bin]]
+name="hyper-desktop"
+path="src/main.rs"
+
+[features]
+default=["custom-protocol"]
+custom-protocol=["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build="2"
+resvg={version="0.45",default-features=false}
+[dependencies]
+tauri={version="2",features=["tray-icon"]}
+tokio={version="1",features=["full"]}
+reqwest={version="0.12",features=["stream"]}
+rusqlite={version="0.32",features=["bundled"]}
+serde={version="1",features=["derive"]}
+serde_json="1"
+arboard={version="3",default-features=false}
+anyhow="1"
+fs2="0.4"
+base64="0.22"
+
+httpdate="1"
+tempfile="3"
+
+[profile.dev.package.hyper-desktop]
+opt-level = 2
+debug = false

@@ -1,0 +1,53 @@
+use super::*;
+
+#[derive(Clone,Copy,Serialize,Deserialize,Debug,PartialEq)]
+pub struct Settings {
+    pub connections: usize,
+    pub maximum: usize,
+    pub concurrent: usize,
+    pub retries: usize,
+    pub backoff: u64,
+    pub connect: u64,
+    pub read: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { connections:8, maximum:32, concurrent:3, retries:5, backoff:1, connect:15, read:30 }
+    }
+}
+
+impl Settings {
+    pub fn validate(self) -> R<Self> {
+        anyhow::ensure!((1..=32).contains(&self.maximum) && (1..=self.maximum).contains(&self.connections),
+            "Connections must be within the selected maximum (1–32)");
+        anyhow::ensure!((1..=32).contains(&self.concurrent) && self.retries <= 5 &&
+            (1..=60).contains(&self.backoff) && (1..=3600).contains(&self.connect) &&
+            (1..=3600).contains(&self.read), "Settings are outside their allowed ranges");
+        Ok(self)
+    }
+
+    pub fn load(db:&Connection) -> R<Self> {
+        use rusqlite::OptionalExtension;
+        let data:Option<String> = db.query_row("SELECT data FROM engine WHERE id=1",[],|r|r.get(0)).optional()?;
+        match data {
+            Some(s) => serde_json::from_str::<Self>(&s)?.validate(),
+            None => Ok(Self::default())
+        }
+    }
+
+    pub fn save(self,db:&Connection) -> R<()> {
+        self.validate()?;
+        db.execute("INSERT OR REPLACE INTO engine(id,data) VALUES(1,?)",[serde_json::to_string(&self)?])?;
+        Ok(())
+    }
+
+    pub fn delay(self, attempt:usize) -> u64 { self.backoff << attempt }
+
+    pub fn client(self) -> R<reqwest::Client> {
+        let builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(self.connect))
+            .read_timeout(Duration::from_secs(self.read));
+        Ok(builder.build()?)
+    }
+}

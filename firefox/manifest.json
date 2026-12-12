@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"Send to Hyper","version":"1.0","permissions":["contextMenus","nativeMessaging"],"background":{"scripts":["menu.js"]},"browser_specific_settings":{"gecko":{"id":"brook@local.download"}}}

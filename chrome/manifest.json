@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"Send to Hyper","version":"1.0","permissions":["contextMenus","nativeMessaging"],"background":{"service_worker":"menu.js"}}

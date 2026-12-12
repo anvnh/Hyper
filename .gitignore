@@ -1,0 +1,23 @@
+# Rust and Tauri build output
+/target/
+/gen/schemas/
+
+# Frontend dependencies and build output
+/node_modules/
+/dist/
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Local logs and generated project/research artifacts
+*.log
+/craft.json
+/feed.json
+/usage.json
+/capture/
+/checks/
+/inbox/
+/investigation.cany/
+/pinned/

@@ -1,0 +1,52 @@
+{
+  "productName": "Hyper",
+  "version": "0.1.0",
+  "identifier": "dev.hyper.desktop",
+  "build": {
+    "frontendDist": "dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Hyper",
+        "width": 1050,
+        "height": 680,
+        "minWidth": 760,
+        "minHeight": 520,
+        "visible": false,
+        "focus": false,
+        "url": "frontend/desktop.html"
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis",
+      "msi",
+      "deb",
+      "rpm",
+      "appimage"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png",
+      "icons/16x16.png",
+      "icons/24x24.png",
+      "icons/32x32.png",
+      "icons/48x48.png",
+      "icons/64x64.png",
+      "icons/96x96.png",
+      "icons/128x128.png",
+      "icons/256x256.png"
+    ],
+    "resources": [
+      "icons/ATTRIBUTION.txt"
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}

@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "Range header",
+      "value": "Content-Range:",
+      "group": "Downloads",
+      "source": "function 0x5851f0"
+    },
+    {
+      "name": "Save speed setting",
+      "value": true,
+      "group": "Downloads",
+      "source": "function 0x5be4c0"
+    },
+    {
+      "name": "Save queue",
+      "value": true,
+      "group": "Downloads",
+      "source": "function 0x49eb60"
+    },
+    {
+      "name": "Connections per download",
+      "value": 8,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Maximum connections",
+      "value": 32,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Active jobs",
+      "value": 3,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Retry count",
+      "value": 5,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Initial backoff seconds",
+      "value": 1,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Retry delays in seconds",
+      "value": "1, 2, 4, 8, 16",
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Connection timeout seconds",
+      "value": 15,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Read timeout seconds",
+      "value": 30,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Range response status",
+      "value": 206,
+      "group": "Downloads",
+      "source": "User-specified Hyper defaults in src/settings.rs and src/engine.rs"
+    },
+    {
+      "name": "Minimum segment bytes",
+      "value": 1048576,
+      "group": "Downloads",
+      "estimated": true
+    },
+    {
+      "name": "Maximum segment bytes",
+      "value": 16777216,
+      "group": "Downloads",
+      "estimated": true
+    },
+    {
+      "name": "Segment divisor",
+      "value": 8,
+      "group": "Downloads",
+      "estimated": true
+    }
+  ]
+}
