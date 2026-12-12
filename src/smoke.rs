@@ -122,8 +122,14 @@ async fn scenario() -> R<String> {
 
 pub async fn exercise() -> R<String> {
     timeout(Duration::from_secs(14),async {
-        let (message,policy,limits)=tokio::try_join!(scenario(),policy_check(),limit_check())?;
-        Ok(format!("{message}; {policy}; {limits}"))
+        let (message,policy,limits,integrity,checkpoint)=tokio::try_join!(
+            scenario(), policy_check(), limit_check(), integrity_check(), checkpoint_check()
+        )?;
+        #[cfg(all(debug_assertions, not(test)))]
+        let crash = process_restart().await?;
+        #[cfg(any(not(debug_assertions), test))]
+        let crash = "subprocess check runs in debug desktop capture";
+        Ok(format!("{message}; {policy}; {limits}; {integrity}; {checkpoint}; {crash}"))
     }).await?
 }
 
@@ -192,7 +198,7 @@ async fn policy_check() -> R<String> {
     socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
     let (mut socket,req)=receive(&listener).await?;
     ensure!(start.elapsed()>=Duration::from_secs(2) && req.contains("bytes=0-0"));
-    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/8388608\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
+    socket.write_all(b"HTTP/1.1 206 Partial Content\r\nETag: \"stable\"\r\nContent-Range: bytes 0-0/8388608\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
     let mut pending=Vec::new();
     for _ in 0..4 {
         let (socket,req)=receive(&listener).await?;
@@ -221,7 +227,7 @@ async fn limit_check() -> R<String> {
     enqueue(&mut state.db.lock().unwrap(),&url,0,"Main",false)?;
     let worker=tokio::spawn(run(state.clone()));
     let (mut probe,_)=receive(&listener).await?;
-    probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/67108864\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
+    probe.write_all(b"HTTP/1.1 206 Partial Content\r\nETag: \"stable\"\r\nContent-Range: bytes 0-0/67108864\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
     let mut sockets=vec![];
     for _ in 0..32 {
         let (socket,request)=receive(&listener).await?;
@@ -242,4 +248,213 @@ async fn limit_check() -> R<String> {
     worker.abort();
     let _=worker.await;
     Ok("32 simultaneous ranges, configured 1s stalled read timeout, retry budget of two exhausted with no published file".into())
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+async fn integrity_check() -> R<String> {
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let root = folder.path();
+    std::fs::create_dir(root.join("Hyper"))?;
+    let state = open(root)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/sample",listener.local_addr()?);
+    enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
+    let existing = state.folder.join("1-sample");
+    std::fs::write(&existing, b"keep me")?;
+    let worker = tokio::spawn(run(state.clone()));
+    let (mut probe, _) = receive(&listener).await?;
+    probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nETag: \"one\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\na").await?;
+    let (mut changed, req) = receive(&listener).await?;
+    ensure!(req.contains("if-range: \"one\""));
+    changed.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\nETag: \"two\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nwrong").await?;
+    let (mut full, req) = receive(&listener).await?;
+    ensure!(!req.contains("range:"));
+    const FULL: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    full.write_all(FULL).await?;
+    let job = wait_for(&state, |j| j.status == "Complete").await?;
+    ensure!(std::fs::read(existing)? == b"keep me");
+    ensure!(job.digest == digest(b"hello"));
+    ensure!(digest(&std::fs::read(state.folder.join(&job.name))?) == job.digest);
+
+    // Absence of a strong validator forces one fresh, full response.
+    enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
+    let (mut probe, _) = receive(&listener).await?;
+    probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
+    let (mut full, req) = receive(&listener).await?;
+    ensure!(!req.contains("range:"));
+    full.write_all(FULL).await?;
+    loop {
+        if read(&state.db.lock().unwrap(),2)?.status == "Complete" {break;}
+        sleep(Duration::from_millis(20)).await;
+    }
+    ensure!(digest(&std::fs::read(state.folder.join("2-sample"))?) == digest(b"hello"));
+    enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
+    let (mut socket, _) = receive(&listener).await?;
+    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+    loop {
+        if read(&state.db.lock().unwrap(),3)?.status.starts_with("Failed") {break;}
+        sleep(Duration::from_millis(20)).await;
+    }
+    ensure!(!state.folder.join("3-sample").exists());
+    state.config.lock().unwrap().0.retries = 0;
+    enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
+    let (mut truncated, _) = receive(&listener).await?;
+    truncated.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort").await?;
+    truncated.shutdown().await?;
+    drop(truncated);
+    loop {
+        if read(&state.db.lock().unwrap(), 4)?.status.starts_with("Failed") {break;}
+        sleep(Duration::from_millis(20)).await;
+    }
+    ensure!(!state.folder.join("4-sample").exists());
+    worker.abort();
+    let _ = worker.await;
+    // Reopen the journal at both sides of the atomic rename.
+    for renamed in [false, true] {
+        let mut pending = job.clone();
+        pending.status = "Finalizing".into();
+        let dest = state.folder.join(&pending.name);
+        if !renamed {
+            publish::move_new(&dest, &state.folder.join(".hyper-1.part"))?;
+        }
+        save(&state.db.lock().unwrap(), &pending)?;
+        let restarted = open(root)?;
+        let task = tokio::spawn(run(restarted.clone()));
+        let finished = wait_for(&restarted, |j| j.status == "Complete").await?;
+        ensure!(finished.name == pending.name && digest(&std::fs::read(dest)?) == digest(b"hello"));
+        task.abort();
+        let _ = task.await;
+    }
+    Ok("changed/missing validators, collision, permanent 404, truncated body rejected, SHA-256, pre/post rename recovery passed".into())
+}
+
+async fn checkpoint_check() -> R<String> {
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let root = folder.path();
+    std::fs::create_dir(root.join("Hyper"))?;
+    let state = open(root)?;
+    state.config.lock().unwrap().0.origin = 2;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/parts", listener.local_addr()?);
+    enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
+    let task = tokio::spawn(run(state.clone()));
+    const PROBE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/3145728\r\nETag: \"v\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx";
+    let (mut probe, _) = receive(&listener).await?;
+    probe.write_all(PROBE).await?;
+    let mut held = vec![];
+    for _ in 0..2 {
+        held.push(receive(&listener).await?);
+    }
+    ensure!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    for _ in 0..20 {
+        state.update(1, "Paused")?;
+        state.update(1, "Queued")?;
+    }
+    state.update(1, "Paused")?;
+    wait_for(&state, |j| j.status == "Paused" && state.active.lock().unwrap().is_empty()).await?;
+    drop(held);
+    task.abort();
+    let _ = task.await;
+    // Discard requests already queued by cancelled attempts before reopening.
+    while let Ok(Ok(_)) = timeout(Duration::from_millis(50), listener.accept()).await {}
+    // Simulate a crash after the last two segments committed, then damage the middle one.
+    let mut job = read(&state.db.lock().unwrap(),1)?;
+    job.status = "Downloading".into();
+    job.done = 2 * BLOCK;
+    let mut bytes = vec![0; 3 * BLOCK as usize];
+    bytes[2 * BLOCK as usize..].fill(3);
+    std::fs::write(state.folder.join(".hyper-1.part"), &bytes)?;
+    {
+        let db = state.db.lock().unwrap();
+        save(&db,&job)?;
+        for n in 1..=2u64 {
+            let hash = digest(&vec![n as u8 + 1; BLOCK as usize]);
+            ensure!(db.execute("UPDATE segments SET digest=? WHERE job=1 AND start=?",
+                rusqlite::params![hash, n*BLOCK])? == 1);
+        }
+    }
+    drop(state);
+    let restored = open(root)?;
+    let task = tokio::spawn(run(restored.clone()));
+    let (mut probe, _) = receive(&listener).await?;
+    probe.write_all(PROBE).await?;
+    let mut offsets = vec![];
+    for _ in 0..2 {
+        let (mut socket, req) = receive(&listener).await?;
+        let start: u64 = req.split("range: bytes=").nth(1).unwrap().split('-').next().unwrap().parse()?;
+        ensure!(start == 0 || start == BLOCK, "valid out-of-order segment downloaded again");
+        offsets.push(start);
+        let end = start + BLOCK - 1;
+        let header = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/3145728\r\nETag: \"v\"\r\nContent-Length: {BLOCK}\r\nConnection: close\r\n\r\n");
+        socket.write_all(header.as_bytes()).await?;
+        let block = vec![(start/BLOCK + 1) as u8; BLOCK as usize];
+        socket.write_all(&block).await?;
+        bytes[start as usize..=end as usize].copy_from_slice(&block);
+    }
+    offsets.sort();
+    ensure!(offsets == [0, BLOCK]);
+    let done = wait_for(&restored, |j| j.status == "Complete").await?;
+    ensure!(digest(&std::fs::read(restored.folder.join(done.name))?) == digest(&bytes));
+    task.abort();
+    Ok("20 rapid pause/resumes, origin ceiling, out-of-order reuse and damaged segment repair with SHA-256 passed".into())
+}
+
+
+// This helper runs only in a separate debug executable, with a fresh SQLite
+// database and a loopback fixture. It deliberately skips all Rust destructors.
+#[cfg(debug_assertions)]
+pub fn crash_child(args: &[String]) -> R<()> {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").canonicalize()?;
+    let root = PathBuf::from(&args[2]).canonicalize()?;
+    ensure!(root.parent() == Some(base.as_path()));
+    ensure!(root.file_name().unwrap().to_string_lossy().starts_with("hyper-crash-"));
+    let port = args[3].parse::<u16>()?;
+    std::fs::create_dir(root.join("Hyper"))?;
+    std::fs::File::create_new(root.join("test.sqlite"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let app = open(&root)?;
+        let url = format!("http://127.0.0.1:{port}/interrupted.bin");
+        enqueue(&mut app.db.lock().unwrap(), &url, 0, "Main", false)?;
+        let _runner = tokio::spawn(run(app.clone()));
+        timeout(Duration::from_secs(5), wait_for(&app, |j| j.done == BLOCK)).await??;
+        std::process::exit(73)
+    })
+}
+
+#[cfg(all(debug_assertions, not(test)))]
+async fn process_restart() -> R<&'static str> {
+    let folder = tempfile::Builder::new().prefix("hyper-crash-")
+        .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let gate = Arc::new(AtomicU64::new(BLOCK));
+    let seen = Arc::new(AtomicU64::new(0));
+    let (limit, requests) = (gate.clone(), seen.clone());
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(serve(stream, limit.clone(), requests.clone()));
+        }
+    });
+    let status = tokio::process::Command::new(std::env::current_exe()?)
+        .arg("--test-interrupted-transfer")
+        .arg(folder.path())
+        .arg(port.to_string())
+        .kill_on_drop(true)
+        .status().await?;
+    ensure!(status.code() == Some(73), "Child did not reach its checkpoint: {status}");
+    let state = open(folder.path())?;
+    ensure!(read(&state.db.lock().unwrap(), 1)?.done == BLOCK);
+    gate.store(SIZE, Relaxed);
+    let runner = tokio::spawn(run(state.clone()));
+    let job = wait_for(&state, |j| j.status == "Complete").await?;
+    runner.abort();
+    server.abort();
+    let expected: Vec<_> = (1..=8u8).flat_map(|n| vec![n; BLOCK as usize]).collect();
+    ensure!(digest(&std::fs::read(state.folder.join(job.name))?) == digest(&expected));
+    Ok("abrupt child process exit after 1 MiB, SQLite reopen and 8 MiB SHA-256 passed")
 }

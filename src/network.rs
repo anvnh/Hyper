@@ -1,0 +1,139 @@
+use super::*;
+use anyhow::{bail, ensure};
+use reqwest::{header::*, Response, Url};
+use tokio::{sync::Notify, time::Instant};
+
+#[derive(Debug)]
+pub struct Transient(pub String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Transient {}
+
+pub fn retryable(e: &anyhow::Error) -> bool {
+    e.is::<Transient>() || e.downcast_ref::<reqwest::Error>()
+        .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.is_request())
+}
+
+struct Budget {
+    count: usize,
+    capacity: usize,
+    until: Instant,
+    successes: usize,
+}
+
+pub struct Origin {
+    budget: Mutex<Budget>,
+    wake: Notify,
+}
+
+pub struct Permit(Arc<Origin>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.budget.lock().unwrap().count -= 1;
+        self.0.wake.notify_waiters();
+    }
+}
+
+impl Permit {
+    fn restrict(&self, seconds: u64, ceiling: usize) {
+        let mut b = self.0.budget.lock().unwrap();
+        b.capacity = (b.capacity.min(ceiling) / 2).max(1);
+        b.successes = 0;
+        b.until = b.until.max(Instant::now() + Duration::from_secs(seconds));
+    }
+
+    pub fn success(&self) {
+        let mut b = self.0.budget.lock().unwrap();
+        if b.until <= Instant::now() && b.capacity < 32 {
+            b.successes += 1;
+            if b.successes >= b.capacity * 2 {
+                b.capacity += 1;
+                b.successes = 0;
+                self.0.wake.notify_waiters();
+            }
+        }
+    }
+}
+
+async fn acquire(w: &Worker, url: &Url) -> Permit {
+    let origin = w.origins.lock().unwrap().entry(url.origin().ascii_serialization())
+        .or_insert_with(|| Arc::new(Origin {
+            budget: Mutex::new(Budget {
+                count: 0, capacity: 32, until: Instant::now(), successes: 0,
+            }),
+            wake: Notify::new(),
+        })).clone();
+    loop {
+        let changed = origin.wake.notified();
+        let until = {
+            let mut b = origin.budget.lock().unwrap();
+            let cap = w.config.lock().unwrap().0.origin;
+            if b.until <= Instant::now() && b.count < b.capacity.min(cap) {
+                b.count += 1;
+                return Permit(origin.clone());
+            }
+            b.until
+        };
+        if until > Instant::now() {
+            tokio::time::sleep_until(until).await;
+        } else {
+            changed.await;
+        }
+    }
+}
+
+pub fn retry_seconds(value: &str) -> u64 {
+    value.parse::<u32>().map(u64::from).unwrap_or_else(|_| {
+        httpdate::parse_http_date(value).ok()
+            .and_then(|date| date.duration_since(SystemTime::now()).ok())
+            .map(|delay| delay.as_secs() + 1).unwrap_or(0)
+    })
+}
+
+pub async fn get(w: &Worker, raw: &str, range: Option<(u64,u64)>, tag: &str)
+    -> R<(Response, Permit)>
+{
+    let mut url = Url::parse(raw)?;
+    for _ in 0..=10 {
+        ensure!(valid(url.as_str()), "Invalid redirect");
+        let permit = acquire(w, &url).await;
+        let mut req = w.client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
+        if let Some((start,end)) = range {
+            req = req.header(RANGE, format!("bytes={start}-{end}"));
+            if !tag.is_empty() {
+                req = req.header(IF_RANGE, tag);
+            }
+        }
+        let r = req.send().await.map_err(reqwest::Error::without_url)?;
+        let status = r.status().as_u16();
+        let delay = r.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok())
+            .map(retry_seconds).unwrap_or_default();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let next = url.join(r.headers().get(LOCATION)
+                .ok_or_else(|| anyhow::anyhow!("Missing redirect location"))?.to_str()?)?;
+            ensure!(url.scheme() != "https" || next.scheme() == "https", "Insecure redirect");
+            url = next;
+            drop(r);
+            drop(permit);
+            if delay > 0 { tokio::time::sleep(Duration::from_secs(delay)).await; }
+            continue;
+        }
+        if matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504) {
+            let ceiling = w.config.lock().unwrap().0.origin;
+            permit.restrict(delay.max(1), ceiling);
+            return Err(Transient(format!("HTTP {status}")).into());
+        }
+        if !matches!(status, 200 | 206) && !(range.is_some() && matches!(status, 400 | 416 | 501)) {
+            bail!("HTTP {status}");
+        }
+        ensure!(r.headers().get(CONTENT_ENCODING).is_none_or(|v| v == "identity"),
+            "Unexpected content encoding");
+        return Ok((r, permit));
+    }
+    bail!("Too many redirects")
+}

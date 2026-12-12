@@ -28,9 +28,15 @@ anyhow="1"
 fs2="0.4"
 base64="0.22"
 
+tokio-util={version="0.7",features=["rt"]}
+sha2="0.10"
+same-file="1"
 httpdate="1"
 tempfile="3"
 
 [profile.dev.package.hyper-desktop]
 opt-level = 2
 debug = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = {version="1",features=["fs"]}

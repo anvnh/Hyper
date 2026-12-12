@@ -6,7 +6,7 @@ import {Download,Inbox,Clock,Pause,Play,CheckCircle2,Clipboard,Folder,Plus,Searc
 import {Button} from './button'
 import './style.css'
 type Job={id:number,url:string,name:string,status:string,done:number,size:number,queue:string,at:number}
-type Options={connections:number,maximum:number,concurrent:number,retries:number,backoff:number,connect:number,read:number}
+type Options={origin:number,connections:number,maximum:number,concurrent:number,retries:number,backoff:number,connect:number,read:number}
 type Model={settings?:Options,speeds:Record<number,number>,jobs:Job[],rate:number,folder:string,shot:boolean}
 const speedText=(n:number)=>n>=2**30?(n/2**30).toFixed(2)+' GB/s':n>=2**20?(n/2**20).toFixed(2)+' MB/s':(n/1024).toFixed(1)+' KB/s'
 function eta(seconds:number){
@@ -36,6 +36,7 @@ function Preferences({initial,close,save,error}:{initial:Options,close:()=>void,
  <p className="text-xs text-slate-500">Changes apply when a download starts or resumes.</p>
  {field('connections','Connections per file',1,draft.maximum||32)}
  {field('maximum','Connection ceiling per file (up to 32)',1,32)}
+ {field('origin','Connections per origin (up to 32)',1,32)}
  {field('concurrent','Simultaneous downloads',1,32)}
  <div className="border-t pt-3">{field('retries','Retry attempts (0–5)',0,5)}</div>
  {field('backoff','First retry delay (seconds)',1,60)}
@@ -130,7 +131,7 @@ function App(){
          <span className="text-slate-500">ETA {rate>0&&j.size>j.done?eta((j.size-j.done)/rate):'—'}</span>
        </div>}
      </div>
-     <div className="w-20 text-right">{!complete&&<Button variant="outline" title={running?'Pause':'Start'} onClick={()=>call(running?'pause':'resume',j.id)}>{running?<Pause/>:<Play/>}</Button>}</div>
+     <div className="w-20 text-right">{!complete&&j.status!=='Finalizing'&&<Button variant="outline" title={running?'Pause':'Start'} onClick={()=>call(running?'pause':'resume',j.id)}>{running?<Pause/>:<Play/>}</Button>}</div>
    </div>
  })}</section>
  <small className="flex items-center gap-2 mt-4"><Folder/>{data.folder}</small>

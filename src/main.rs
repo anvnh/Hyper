@@ -1,28 +1,44 @@
 #![cfg_attr(windows,windows_subsystem="windows")]
 mod engine;
+mod database;
+mod scheduler;
+mod ipc;
+mod network;
+mod publish;
+use database::*;
+use ipc::native;
+use scheduler::run;
+use tokio_util::sync::CancellationToken;
 mod settings;
 use settings::Settings;
 use std::collections::HashMap;
 #[cfg(any(test, debug_assertions))]
 mod smoke;
 
-fn recover(db: &Connection) -> R<()> {
-    for mut job in jobs(db)? {
-        if job.status == "Downloading" {
-            job.status = "Queued".into();
-            save(db, &job)?;
-        }
-    }
-    Ok(())
-}
-use std::{path::PathBuf,sync::{Arc,Mutex,atomic::{AtomicU64,Ordering::Relaxed}},time::{SystemTime,UNIX_EPOCH,Duration}};
+use std::{
+    path::PathBuf,
+    sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tauri::{Manager,State};
 use serde::{Serialize,Deserialize};
 use rusqlite::Connection;
 use anyhow::Result as R;
 use serde_json::{Value,json};
 #[derive(Clone,Serialize,Deserialize,Default)]
-struct Job{id:i64,url:String,name:String,status:String,at:u64,queue:String,done:u64,size:u64,tag:String}
+struct Job {
+    id: i64,
+    url: String,
+    name: String,
+    status: String,
+    at: u64,
+    queue: String,
+    done: u64,
+    size: u64,
+    tag: String,
+    #[serde(default)] resource: String,
+    #[serde(default)] digest: String,
+}
 // Transfer counters exclude bytes recovered from the saved checkpoint.
 struct Meter {
     written: AtomicU64,
@@ -57,7 +73,7 @@ struct Worker {
     meter: Meter,
     bytes: AtomicU64,
     client: reqwest::Client,
-    origin: String,
+    cancel: CancellationToken,
     single: std::sync::atomic::AtomicBool,
 }
 impl std::ops::Deref for Worker {
@@ -65,10 +81,14 @@ impl std::ops::Deref for Worker {
     fn deref(&self) -> &App { &self.app }
 }
 struct App {
-    db: Mutex<Connection>, folder:PathBuf, rate:AtomicU64, shot:Option<PathBuf>,
+    db: Mutex<Connection>,
+    folder: PathBuf,
+    rate: AtomicU64,
+    shot: Option<PathBuf>,
     config: Mutex<(Settings,reqwest::Client)>,
     active: Mutex<HashMap<i64,std::sync::Weak<Worker>>>,
-    cooldown: Mutex<HashMap<String,tokio::time::Instant>>,
+    origins: Mutex<HashMap<String, Arc<network::Origin>>>,
+    wake: tokio::sync::Notify,
     clock: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
 }
 impl App {
@@ -77,14 +97,14 @@ impl App {
         Ok(Arc::new(Self {
             db:Mutex::new(db),folder,rate:AtomicU64::new(rate),shot,
             config:Mutex::new((cfg,cfg.client()?)),active:Mutex::default(),
-            cooldown:Mutex::default(),clock:Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now()))
+            origins:Mutex::default(),wake:Default::default(),clock:Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now()))
         }))
     }
 
     fn start(self:&Arc<Self>,j:&Job,client:reqwest::Client) -> Arc<Worker> {
         let worker=Arc::new(Worker {
             app:self.clone(),meter:Meter::default(),bytes:AtomicU64::new(j.done),client,
-            origin:reqwest::Url::parse(&j.url).unwrap().origin().ascii_serialization(),
+            cancel:CancellationToken::new(),
             single:false.into()
         });
         self.active.lock().unwrap().insert(j.id,Arc::downgrade(&worker));
@@ -92,157 +112,16 @@ impl App {
     }
 }
 type Shared=Arc<App>;
-fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()}
-fn jobs(db:&Connection)->R<Vec<Job>>{
- let mut q=db.prepare("SELECT data FROM jobs ORDER BY id")?;
- let mut out=vec![];
- for row in q.query_map([],|r|r.get::<_,String>(0))?{out.push(serde_json::from_str(&row?)?)}
- Ok(out)
-}
-fn save(db:&Connection,j:&Job)->R<()>{
- db.execute("UPDATE jobs SET data=?1 WHERE id=?2",rusqlite::params![serde_json::to_string(j)?,j.id])?;Ok(())
-}
-fn valid(url:&str)->bool{reqwest::Url::parse(url).is_ok_and(|u|matches!(u.scheme(),"http"|"https")&&u.has_host()&&u.username().is_empty()&&u.password().is_none())}
-fn enqueue(db:&mut Connection,url:&str,at:u64,queue:&str,review:bool)->R<()>{
- anyhow::ensure!(valid(url),"Enter an HTTP or HTTPS link");
- let tx=db.transaction()?;
- tx.execute("INSERT INTO jobs(data) VALUES('')",[])?;
- let id=tx.last_insert_rowid();
- let raw=reqwest::Url::parse(url)?;
- let name:String=raw.path_segments().and_then(|mut x|x.next_back()).unwrap_or("").chars().filter(|c|c.is_ascii_alphanumeric()||"._- ".contains(*c)).take(130).collect();
- let name=name.trim_matches([' ','.']);
- let j=Job{id,url:url.into(),name:format!("{}-{}",id,if name.is_empty(){"download"}else{name}),status:if review{"Review"}else{"Queued"}.into(),at,queue:queue.into(),..Default::default()};
- save(&tx,&j)?;tx.commit()?;Ok(())
-}
-impl App{
- fn checkpoint(&self,j:&Job)->R<()>{
- let db=self.db.lock().unwrap();
- let data:String=db.query_row("SELECT data FROM jobs WHERE id=?",[j.id],|r|r.get(0))?;
- let old:Job=serde_json::from_str(&data)?;
- anyhow::ensure!(old.status=="Downloading"||j.status=="Complete","Stopped");
- save(&db,j)
- }
- fn update(&self,id:i64,status:&str)->R<()>{
- let db=self.db.lock().unwrap();
- for mut j in jobs(&db)?{if j.id==id && j.status!="Complete"{
- if status.starts_with("Failed") && j.status!="Downloading"{continue}
- j.status=status.into();if status=="Queued"{j.at=0}save(&db,&j)?;
- }}
- Ok(())
- }
- fn next(&self)->R<Option<Job>>{
- let db=self.db.lock().unwrap();
- if let Some(mut j)=jobs(&db)?.into_iter().find(|j|j.status=="Queued"&&j.at<=now() && !self.active.lock().unwrap().contains_key(&j.id)){
- j.status="Downloading".into();save(&db,&j)?;return Ok(Some(j))
- }Ok(None)
- }
-}
-fn current(s:&App,id:i64) -> Option<Job> {
-    let db=s.db.lock().unwrap();
-    let row:String=db.query_row("SELECT data FROM jobs WHERE id=?",[id],|r|r.get(0)).ok()?;
-    serde_json::from_str::<Job>(&row).ok().filter(|j|j.status=="Downloading")
-}
-
-async fn download(w:Arc<Worker>,id:i64,cfg:Settings) {
-    let work=async {
-        for i in 0..=cfg.retries {
-            let Some(job)=current(&w,id) else {break};
-            let count=(cfg.connections >> i).max(1);
-            match engine::transfer(w.clone(),job,count).await {
-                Ok(()) => break,
-                Err(err) => {
-                    if i==cfg.retries {
-                        let _=w.update(id,&format!("Failed · {err}"));
-                        break
-                    }
-                    tokio::time::sleep(Duration::from_secs(cfg.delay(i))).await;
-                }
-            }
-        }
-    };
-    let stop=async {loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        if current(&w,id).is_none(){break}
-    }};
-    tokio::select!{_=work=>{},_=stop=>{}}
-    w.active.lock().unwrap().remove(&id);
-}
-
-async fn run(s:Shared) {
-    let mut tasks=tokio::task::JoinSet::new();
-    loop {
-        let (cfg,client)=s.config.lock().unwrap().clone();
-        while tasks.len()<cfg.concurrent {
-            let Ok(Some(job))=s.next() else {break};
-            let w=s.start(&job,client.clone());
-            tasks.spawn(download(w,job.id,cfg));
-        }
-        tokio::select! {
-            _=tasks.join_next(), if !tasks.is_empty()=>{},
-            _=tokio::time::sleep(Duration::from_millis(500))=>{}
-        }
-    }
-}
-#[tauri::command]
-fn action(s:State<Shared>,op:String,arg:Value)->Result<Value,String>{
- (||->R<Value>{
- match op.as_str(){
- "add"=>enqueue(&mut s.db.lock().unwrap(),arg["url"].as_str().unwrap_or("").trim(),arg["at"].as_u64().unwrap_or(0),arg["queue"].as_str().unwrap_or("Main"),false)?,
- "hold"|"release"=>{
- let db=s.db.lock().unwrap();
- for mut j in jobs(&db)?{if Some(j.queue.as_str())==arg.as_str(){
- if op=="hold"&&matches!(j.status.as_str(),"Queued"|"Downloading"){j.status="Held".into();save(&db,&j)?}
- if op=="release"&&j.status=="Held"{j.status="Queued".into();save(&db,&j)?}
- }}
- },
- "pause"|"resume"=>s.update(arg.as_i64().unwrap_or(0),if op=="pause"{"Paused"}else{"Queued"})?,
- "settings"=>{
- let cfg=serde_json::from_value::<Settings>(arg)?.validate()?;
- let client=cfg.client()?;
- cfg.save(&s.db.lock().unwrap())?;
- *s.config.lock().unwrap()=(cfg,client);
- },
- "rate"=>{let n=arg.as_u64().unwrap_or(0).min(10000000);s.db.lock().unwrap().execute("UPDATE prefs SET rate=?",[n])?;s.rate.store(n,Relaxed)},
- "clip"=>{let x=arboard::Clipboard::new()?.get_text()?;return Ok(json!(if valid(x.trim()){x.trim()}else{""}))},
- "shot"=>{use base64::Engine;if let Some(p)=&s.shot{std::fs::write(p,base64::engine::general_purpose::STANDARD.decode(arg.as_str().unwrap_or(""))?)?;std::process::exit(0)}},
- "list"=>{},
- _=>anyhow::bail!("Unknown action")
- }
- let mut list=jobs(&s.db.lock().unwrap())?;
- let mut speeds = serde_json::Map::new();
- {
- let active=s.active.lock().unwrap();
- for j in &mut list {
-     if j.status=="Downloading" {
-         if let Some(w)=active.get(&j.id).and_then(|weak|weak.upgrade()){
-             j.done=w.bytes.load(Relaxed);
-             speeds.insert(j.id.to_string(),json!(w.meter.speed()));
-         }
-     }
- }
- }
- Ok(json!({"settings":s.config.lock().unwrap().0,"speeds":speeds,"jobs":list,"rate":s.rate.load(Relaxed),"shot":s.shot.is_some(),"folder":s.folder}))
- })().map_err(|e|e.to_string())
-}
-fn database(path:PathBuf)->R<Connection>{
- let db=Connection::open(path)?;
- db.busy_timeout(Duration::from_secs(5))?;
- db.execute_batch("CREATE TABLE IF NOT EXISTS engine(id INTEGER PRIMARY KEY,data TEXT NOT NULL);CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,data TEXT);CREATE TABLE IF NOT EXISTS prefs(rate INTEGER);INSERT INTO prefs SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM prefs);")?;
- Ok(db)
-}
-fn native(mut db:Connection)->R<()>{
- use std::io::{Read,Write};
- let mut input=std::io::stdin().lock();
- let mut len=[0;4];input.read_exact(&mut len)?;
- let n=u32::from_ne_bytes(len);anyhow::ensure!(n<=65536);
- let mut data=vec![0;n as usize];input.read_exact(&mut data)?;
- let msg:Value=serde_json::from_slice(&data)?;
- enqueue(&mut db,msg["url"].as_str().unwrap_or(""),0,"Browser",true)?;
- let reply=br#"{"ok":true}"#;
- let mut out=std::io::stdout().lock();out.write_all(&(reply.len() as u32).to_ne_bytes())?;out.write_all(reply)?;Ok(())
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 fn main(){
  let args:Vec<_>=std::env::args().collect();
+ #[cfg(debug_assertions)]
+ if args.get(1).map(String::as_str) == Some("--test-interrupted-transfer") {
+     smoke::crash_child(&args).expect("Isolated restart fixture");
+     return;
+ }
  let shot=args.iter().position(|x|x=="--screenshot").and_then(|i|args.get(i+1)).map(PathBuf::from);
  let dir=PathBuf::from(std::env::var_os(if cfg!(windows){"LOCALAPPDATA"}else{"HOME"}).unwrap()).join(".brook");
  std::fs::create_dir_all(&dir).unwrap();
@@ -253,7 +132,7 @@ fn main(){
  if fs2::FileExt::try_lock_exclusive(&f).is_err(){return}
  Some(f)
  }else{None};
- tauri::Builder::default().invoke_handler(tauri::generate_handler![action]).setup(move|app|{
+ tauri::Builder::default().invoke_handler(tauri::generate_handler![ipc::action]).setup(move|app|{
  let win=app.get_webview_window("main").unwrap();
  win.set_icon(tauri::include_image!("icons/128x128.png"))?;
  let folder=app.path().download_dir()?.join("Hyper");
@@ -264,6 +143,7 @@ fn main(){
      let report = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/transfer-check.txt");
      let result = tauri::async_runtime::block_on(smoke::exercise());
      std::fs::write(report, format!("embedded={} {result:?}", cfg!(feature="custom-protocol")))?;
+     result?;
  }
  #[cfg(windows)]
  win.set_always_on_bottom(true)?;

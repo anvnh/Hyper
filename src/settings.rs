@@ -3,6 +3,8 @@ use super::*;
 #[derive(Clone,Copy,Serialize,Deserialize,Debug,PartialEq)]
 pub struct Settings {
     pub connections: usize,
+    #[serde(default="origin_default")]
+    pub origin: usize,
     pub maximum: usize,
     pub concurrent: usize,
     pub retries: usize,
@@ -11,15 +13,17 @@ pub struct Settings {
     pub read: u64,
 }
 
+fn origin_default() -> usize { 32 }
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { connections:8, maximum:32, concurrent:3, retries:5, backoff:1, connect:15, read:30 }
+        Self { connections:8, origin:origin_default(), maximum:32, concurrent:3, retries:5, backoff:1, connect:15, read:30 }
     }
 }
 
 impl Settings {
     pub fn validate(self) -> R<Self> {
-        anyhow::ensure!((1..=32).contains(&self.maximum) && (1..=self.maximum).contains(&self.connections),
+        anyhow::ensure!((1..=32).contains(&self.origin) && (1..=32).contains(&self.maximum) && (1..=self.maximum).contains(&self.connections),
             "Connections must be within the selected maximum (1–32)");
         anyhow::ensure!((1..=32).contains(&self.concurrent) && self.retries <= 5 &&
             (1..=60).contains(&self.backoff) && (1..=3600).contains(&self.connect) &&
@@ -46,6 +50,7 @@ impl Settings {
 
     pub fn client(self) -> R<reqwest::Client> {
         let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(self.connect))
             .read_timeout(Duration::from_secs(self.read));
         Ok(builder.build()?)
