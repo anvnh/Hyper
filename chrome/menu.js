@@ -1,12 +1,11 @@
 /* Native Messaging only. No content scripts, page access, or cookie-store permission. */
 const api = globalThis.browser || chrome
 const host = 'dev.hyper'
-const defaults = {enabled:false, sites:'', exclude:'', include:'', bypass:false}
+const defaults = {enabled:false, automatic:false, sites:'', exclude:'', include:'', bypass:false}
 const rules = () => api.storage.local.get(defaults)
 const key = t => 'handoff-'+t
 const readPending = async t => (await api.storage.session.get(key(t)))[key(t)]
 const savePending = (t,item) => api.storage.session.set({[key(t)]:item})
-const pendingIds = new Set()
 const words = v => v.toLowerCase().split(/[\s,]+/).filter(Boolean)
 function link(raw) {
   try {
@@ -19,26 +18,31 @@ function basename(item) {
   if (name) return name
   try {return decodeURIComponent(link(item.url).pathname.split('/').pop())} catch {return ''}
 }
-function allowed(item,p) {
-  if(!p.enabled || item.incognito || item.byExtensionId || item.state!=='in_progress'||item.paused||!link(item.url))return false
-  if(item.danger && !['safe','accepted'].includes(item.danger))return false
-  if(item.finalUrl&&!link(item.finalUrl))return false
+function blocked(item,p) {
+  if(!p.enabled)return 'Automatic interception disabled.'
+  if(item.incognito || item.byExtensionId)return 'Private or extension-created download.'
+  if(item.state!=='in_progress'||item.paused)return 'Download already paused or finished.'
+  if(!link(item.url))return 'Unsupported link type.'
+  if(item.danger && !['safe','accepted'].includes(item.danger))return 'Browser safety classification blocked handoff.'
+  if(item.finalUrl&&!link(item.finalUrl))return 'Unsupported final link.'
   const sites = words(p.sites).map(x=>x.replace(/^\*\./,'').replace(/^\./,''))
   for(const raw of [item.url,item.finalUrl,item.referrer]) {
     const u=link(raw)
-    if(u && sites.some(x=>u.hostname===x || u.hostname.endsWith('.'+x)))return false
+    if(u && sites.some(x=>u.hostname===x || u.hostname.endsWith('.'+x)))return 'Excluded website.'
   }
   const name=basename(item).toLowerCase()
   const matches = ext => name.endsWith('.'+ext.replace(/^\./,''))
-  if(words(p.exclude).some(matches))return false
-  return !words(p.include).length || words(p.include).some(matches)
+  if(words(p.exclude).some(matches))return 'Excluded file extension.'
+  if(words(p.include).length && !words(p.include).some(matches))return 'File extension outside the allowed list.'
+  return ''
 }
+const allowed=(item,p)=>!blocked(item,p)
 async function native(message) {
   let timer
   try {
     const response=await Promise.race([
       api.runtime.sendNativeMessage(host,message),
-      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Unavailable')),8000)})
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Unavailable')),message.op==='prompt'?60000:8000)})
     ])
     return response || {ok:false}
   } catch {return {ok:false}} finally {clearTimeout(timer)}
@@ -51,40 +55,124 @@ async function status() {
 async function current(id) {
   return (await api.downloads.search({id}))[0]
 }
+function paused(item){
+  return item?.paused && (item.state==='in_progress'||(item.state==='interrupted'&&item.canResume))
+}
 async function resume(id) {
   if(id==null)return
   const item=await current(id)
-  if(item?.paused && item.state==='in_progress')await api.downloads.resume(id)
+  if(paused(item))await api.downloads.resume(id)
 }
+// Only a reason is retained. Never persist request URLs or headers for diagnostics.
+const decision=reason=>api.storage.session.set({lastDecision:reason}).catch(()=>{})
+const routes=new Map()
+function publicLink(url){
+  const u=link(url)
+  if(!u || u.hash)return false
+  for(const [key,value] of u.searchParams) {
+    if(!/^(download|file|filename|version|v|arch|os|lang|mirror|format|id|release)$/i.test(key)||
+       !/^[\p{L}\p{N}._ /-]{0,180}$/u.test(value))return false
+  }
+  return true
+}
+function redirect(d){
+  if(d.incognito)return
+  const chain=routes.get(d.requestId)
+  if(routes.size>=128)routes.delete(routes.keys().next().value)
+  const safe=(!chain || (chain.safe && chain.next===d.url)) &&
+    d.method==='GET' && publicLink(d.url) && publicLink(d.redirectUrl) &&
+    link(d.redirectUrl).protocol==='https:' && (chain?.urls.length||0)<8
+  routes.set(d.requestId,{safe,next:safe?d.redirectUrl:null,time:Date.now(),
+    urls:safe?[...(chain?.urls||[]),d.url]:[]})
+}
+api.webRequest.onBeforeRedirect.addListener(redirect,{urls:['https://*/*','http://*/*']})
 // DownloadItem alone doesn't establish a method. Only match one recent,
 // direct response. Never inspect request headers, request bodies or cookies.
 const candidates=new Map()
+// Only take over navigations with a clear download signal. A file suffix
+// alone is insufficient (e.g. inline PDFs, media, or a login page).
+function responseName(d,field) {
+  if(d.type!=='main_frame'||!Number.isInteger(d.tabId)||d.tabId<0||!d.requestId)return ''
+  if([d.originUrl,d.documentUrl,d.initiator].some(u=>u&&!link(u)))return ''
+  const cd=field('content-disposition').trim()
+  const mime=field('content-type').split(';')[0].trim().toLowerCase()
+  const attachment=/^attachment\s*(;|$)/i.test(cd)
+  if(!attachment && (cd || !/^application\/(octet-stream|zip|gzip|x-(iso9660-image|7z-compressed|xz|tar|gzip|bzip2|rar-compressed)|vnd\.rar)$/.test(mime)))return ''
+  let name=basename(d)
+  if(attachment){
+    const parts=cd.split(';').slice(1)
+    const names=new Map()
+    for(const part of parts){
+      const match=/^\s*(filename\*?)\s*=\s*(?:"([^"]+)"|([^"\s;,]+))\s*$/i.exec(part)
+      if(!match)return ''
+      const key=match[1].toLowerCase()
+      if(names.has(key))return ''
+      names.set(key,match[2]||match[3])
+    }
+    if(names.has('filename*')){
+      const encoded=/^UTF-8'[a-z-]*'(.+)$/i.exec(names.get('filename*'))
+      if(!encoded)return ''
+      try{name=decodeURIComponent(encoded[1])}catch{return ''}
+    }else if(names.has('filename'))name=names.get('filename')
+  }
+  if(!name || name!==name.trim() || name.length>255 ||
+     /[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(name))return ''
+  if(/\.(iso|img|zip|7z|rar|gz|bz2|xz|zst|tar|tgz|bin)$/i.test(name))return name
+  return attachment && /\.(pdf|mp4|mkv|webm|mp3|flac|wav|ogg|csv|txt|epub)$/i.test(name)?name:''
+}
 function observed(d) {
   const time=Date.now()
   for (const [key,record] of candidates) if(time-record.time>12000)candidates.delete(key)
-  if(d.incognito || d.tabId<0 || !link(d.url) || /[?#]/.test(d.url))return
-  if(candidates.size>=128)candidates.delete(candidates.keys().next().value)
-  const previous=candidates.get(d.url)
+  for(const [key,r] of routes)if(time-r.time>60000)routes.delete(key)
+  if(d.incognito || !publicLink(d.url) || (d.statusCode>=300 && d.statusCode<400))return
+  const chain=routes.get(d.requestId)
+  routes.delete(d.requestId)
+  const urls=[...(chain?.urls||[]),d.url]
+
+  const previous=urls.some(url=>candidates.has(url))
   const headers=d.responseHeaders||[]
   const field=k=>headers.filter(h=>h.name.toLowerCase()===k).map(h=>h.value||'').join(',')
-  const size=Number(field('content-length')), etag=field('etag')
-  const ok=!previous && d.method==='GET' && d.statusCode===200 && !d.fromCache &&
-    /^"[\x21\x23-\x7e]{1,256}"$/.test(etag) &&
-    Number.isSafeInteger(size)&&size>0 &&
-    !field('content-encoding') && !field('www-authenticate') &&
-    !/cookie|authorization|\*/i.test(field('vary')) &&
-    !/private|no-store/i.test(field('cache-control')) &&
-    !/html|json|xml/i.test(field('content-type'))
-  candidates.set(d.url,{time,ok,etag,size})
+  const length=field('content-length'), size=Number(length), etag=field('etag')
+  const has=k=>headers.some(h=>h.name.toLowerCase()===k)
+  const duplicate=k=>headers.filter(h=>h.name.toLowerCase()===k).length>1
+  const reason=previous ? 'Multiple requests matched this URL.' :
+    chain && (!chain.safe || chain.next!==d.url) ? 'Unverified redirect chain.' :
+    d.method!=='GET' ? 'Request was not a GET.' :
+    d.statusCode!==200 ? 'Response was not HTTP 200.' :
+    d.fromCache ? 'Cached response.' :
+    duplicate('content-type') || duplicate('content-disposition') ? 'Ambiguous response headers.' :
+    !/^"[\x21\x23-\x7e]{1,256}"$/.test(etag) ? 'Missing or weak ETag.' :
+    !/^\d+$/.test(length)||!Number.isSafeInteger(size)||size<=0 ? 'Missing or invalid Content-Length.' :
+    field('content-encoding') && field('content-encoding')!=='identity' ? 'Encoded response.' :
+    has('content-range') || has('transfer-encoding') ? 'Partial or ambiguous response.' :
+    has('set-cookie') || has('www-authenticate') || /cookie|authorization|\*/i.test(field('vary')) ||
+      /private|no-store/i.test(field('cache-control')) ? 'Private or session-dependent response.' :
+    /html|json|xml/i.test(field('content-type')) ? 'Document response.' : ''
+  const name=reason?'':responseName(d,field)
+  const record={time,reason,etag,size,urls,url:d.url,name}
+  for(const url of urls)candidates.set(url,record)
+  while(candidates.size>128)candidates.delete(candidates.keys().next().value)
+  return record
 }
 api.webRequest.onHeadersReceived.addListener(observed,
-  {urls:['https://*/*','http://*/*'],types:['main_frame','sub_frame','other']},['responseHeaders'])
+  {urls:['https://*/*','http://*/*'],types:['main_frame','sub_frame','other']},['responseHeaders','extraHeaders'])
 function proof(item) {
-  const record=candidates.get(item.url)
-  candidates.delete(item.url)
-  if(!record?.ok || Date.now()-record.time>12000 ||
-     (item.finalUrl && item.finalUrl!==item.url) || item.totalBytes!==record.size)return null
-  return {etag:record.etag,size:record.size}
+  const r=candidates.get(item.url)
+  if(!r)return {reason:'No matching public response. Check site access and link type.'}
+  for(const url of r.urls)if(candidates.get(url)===r)candidates.delete(url)
+  if(Date.now()-r.time>12000)return {reason:'Response evidence expired.'}
+  if(item.finalUrl && item.finalUrl!==r.url)return {reason:'Final URL differs from observed response.'}
+  return r
+}
+async function ask(p){
+  if(p.automatic)return 'now'
+  const reply=await native({op:'prompt',site:link(p.url).origin,name:p.name||'Download',size:p.size})
+  if(reply.ok!==true || !['now','later','cancel'].includes(reply.choice))return 'unavailable'
+  return reply.choice
+}
+function sameDownload(d,p){
+  return d?.url===p.browserUrl && d.startTime===p.start &&
+    (!d.finalUrl || d.finalUrl===p.url) && d.totalBytes===p.size
 }
 async function remember(t,p){
   // Persist only the download identity, never its URL, name or headers.
@@ -102,9 +190,9 @@ async function recoverOne(t) {
   if(entry.phase==='cancelled'){
     const r=await native({op:'commit',token:t,later:entry.later})
     if(!r.ok){await api.alarms.create(key(t),{when:Date.now()+60000});return}
-  } else if(item.state==='in_progress'||item.state==='complete'){
+  } else if(paused(item)||item.state==='in_progress'||item.state==='complete'){
     if(entry.phase==='accepted'||entry.phase==='preparing')await native({op:'abort',token:t})
-    if(item.paused && item.state==='in_progress')await resume(entry.id)
+    if(paused(item))await resume(entry.id)
   }
   // If an accepted download was interrupted before cancel was acknowledged,
   // leave the durable Review record for the user.
@@ -127,7 +215,8 @@ async function release(t) {
   if(p.phase==='cancelled'){await recoverOne(t);return}
   if(p.phase==='accepted'||p.phase==='preparing'){
     // If cancellation already succeeded the durable Review entry owns the link.
-    if(p.id!=null && (await current(p.id))?.state!=='in_progress'){
+    const item=p.id==null?null:await current(p.id)
+    if(p.id!=null && !paused(item) && item?.state!=='in_progress'){
       await forget(t)
       return
     }
@@ -136,43 +225,92 @@ async function release(t) {
   if(p.id!=null && (await current(p.id))?.startTime===p.start)await resume(p.id)
   await forget(t)
 }
-async function offer(item,automatic) {
-  if(!link(item.url)||item.incognito)return
-  if(automatic && pendingIds.has(item.id))return
-  if(automatic)pendingIds.add(item.id)
-  const token=crypto.randomUUID().replaceAll('-','')
-  let saved=false,verified=null
+// A user cancellation ends this offer. It is never a handoff or a reason
+// for recovery to resume the browser download.
+async function cancelOffer(t,p){
   try {
-    if(automatic) {
-      if(Object.values(await api.storage.session.get(null)).some(p=>p.id===item.id))return
-      const p=await rules()
-      if(!allowed(item,p)||!item.startTime)return
-      verified=proof(item)
-      if(!verified)return
-      if(p.bypass) {await api.storage.local.set({bypass:false});return}
+    await forget(t)
+    if(p.id!=null){
+      const item=await current(p.id)
+      if(!item || item.startTime!==p.start || item.url!==p.browserUrl ||
+         (item.finalUrl && item.finalUrl!==p.url) || (item.totalBytes>0 && item.totalBytes!==p.size) ||
+         (item.state!=='in_progress' && !item.paused)){
+        return decision('Browser download changed or finished before cancellation.')
+      }
+      await api.downloads.cancel(p.id)
     }
-    const bridge=await status()
-    if((!bridge.ok || bridge.version!==1) && automatic)return
-    if(automatic) {
-      const check=await native({op:'probe',url:item.url,...verified})
-      if(!check.ok || !check.verified)return
-      const fresh=await current(item.id)
-      if(!fresh || fresh.url!==item.url||fresh.startTime!==item.startTime||(fresh.finalUrl && fresh.finalUrl!==item.url)||fresh.totalBytes!==verified.size|| !allowed(fresh,await rules()))return
-      item=fresh
+    await decision('Download cancelled.')
+  } catch {
+    await decision('Could not confirm cancellation. Check the browser download.')
+  }
+}
+async function offer(item,intercept,advanced=false) {
+  if(!link(item.url)||item.incognito)return
+  const token=crypto.randomUUID().replaceAll('-','')
+  let saved=false
+  try {
+    const p={start:item.startTime,id:intercept?item.id:null,browserUrl:item.url,url:item.url,
+      referrer:item.referrer||'',name:basename(item),size:item.totalBytes>0?item.totalBytes:null,
+      phase:'offered',running:true,automatic:false}
+    if(intercept){
+      const [prefs,session]=await Promise.all([rules(),api.storage.session.get(null)])
+      if(Object.values(session).some(v=>v?.id===item.id))return
+      const record=proof(item)
+      const reason=blocked(item,prefs)
+      if(reason||!item.startTime)return decision(reason||'Missing start time.')
+      if(record.reason)return decision(record.reason)
+      if(record.urls.some(url=>!allowed({...item,finalUrl:url},prefs)))return decision('Excluded site.')
+      if(p.size && p.size!==record.size)return decision('Download length changed.')
+      if(prefs.bypass){await api.storage.local.set({bypass:false});return decision('Bypassed.')}
+      p.url=record.url
+      p.size=record.size
+      p.verified={etag:record.etag}
+      p.automatic=prefs.automatic===true
     }
-    const pending={start:item.startTime,verified,id:automatic?item.id:null,url:item.url,referrer:item.referrer||'',
-      name:basename(item),size:item.totalBytes>0?item.totalBytes:null,folder:bridge.folder,
-      running:!!bridge.running,connected:!!bridge.ok,phase:'offered'}
-    await remember(token,pending)
+    if(advanced){
+      const info=await status()
+      Object.assign(p,{folder:info.folder,connected:!!info.ok,running:!!info.running})
+    }
+    await remember(token,p)
     saved=true
     await api.alarms.create(key(token),{when:Date.now()+120000})
-    if(automatic)await api.downloads.pause(item.id)
-    const win=await api.windows.create({url:api.runtime.getURL('confirm.html#'+token),type:'popup',width:510,height:670})
-    const latest=await readPending(token)
-    if(latest && latest.phase==='offered')await savePending(token,{...latest,windowId:win.id})
+    if(advanced){
+      const win=await api.windows.create({url:api.runtime.getURL('confirm.html#'+token),type:'popup',width:510,height:670})
+      await savePending(token,{...p,windowId:win.id})
+      return
+    }
+    // The dialog and the browser pause begin together, before any network probe.
+    const [choice,pauseFailed]=await Promise.all([
+      ask(p),intercept && api.downloads.pause(item.id).then(()=>false,()=>true)
+    ])
+    if(choice==='cancel'){
+      await cancelOffer(token,p)
+      return
+    }
+    if(choice==='unavailable'||pauseFailed){
+      await release(token)
+      return decision(pauseFailed?'Could not pause the browser download.':'Hyper unavailable.')
+    }
+    if(intercept){
+      let fresh=await current(item.id)
+      for(const delay of [80,160,320,640,1000]){
+        if(!fresh || fresh.totalBytes>0)break
+        await new Promise(resolve=>setTimeout(resolve,delay))
+        fresh=await current(item.id)
+      }
+      const latest=await rules()
+      if(!paused(fresh) || !sameDownload(fresh,p) || (p.automatic&&!latest.automatic) ||
+         !allowed({...fresh,filename:fresh.filename||p.name,state:'in_progress',paused:false,finalUrl:p.url},latest)){
+        await release(token)
+        return decision('Browser file, size or eligibility changed.')
+      }
+    }
+    const result=await choose(token,choice,{name:p.name})
+    await decision(result.error||'Accepted by Hyper.')
   } catch {
     if(saved)await release(token)
-  } finally {pendingIds.delete(item.id)}
+    await decision('Handoff interrupted. Check the browser and Hyper.')
+  }
 }
 const handling=new Set()
 async function choose(t,choice,options={}) {
@@ -181,7 +319,7 @@ async function choose(t,choice,options={}) {
   try {
     const p=await readPending(t)
     if(!p)return {error:'This offer has expired.'}
-    if(choice==='cancel'){await release(t);return {ok:true}}
+    if(choice==='cancel'){await cancelOffer(t,p);return {ok:true}}
     if(!['now','later'].includes(choice))return {error:'Unknown action.'}
     const u=link(p.url), ref=link(p.referrer)
     const meta={accept:'*/*',language:navigator.language}
@@ -193,29 +331,27 @@ async function choose(t,choice,options={}) {
     if(choice==='now'&&!p.running)return {error:'Open Hyper first, or choose Download later.'}
     if(p.id!=null) {
       const d=await current(p.id)
-      if(!d?.paused||d.state!=='in_progress'||d.url!==p.url||(d.finalUrl && d.finalUrl!==p.url)||d.startTime!==p.start||d.totalBytes!==p.size){await release(t);return {error:'The browser download changed. No handoff made.'}}
+      if(!paused(d)||!sameDownload(d,p)){await release(t);return {error:'The browser download changed. No handoff made.'}}
     }
     await remember(t,{...p,phase:'preparing'})
-    const request={op:'prepare',url:p.url,token:t,name:options.name||'',size:p.size,meta,etag:p.verified?.etag}
-    let result=await native(request)
-    if(!result.ok && !result.duplicate && !result.error)result=await native(request)
-    if(result.ok && result.existing && result.accepted===true && result.token===t){
+    const request={op:'prepare',url:p.url,token:t,name:options.name||'',size:p.size,meta,etag:p.verified?.etag,automatic:!!p.automatic}
+    const result=await native(request)
+    if(result.ok===true && result.existing===true && result.accepted===true && result.token===t){
       if(p.id!=null){
         const d=await current(p.id)
-        if(d?.paused && d.url===p.url && (!d.finalUrl||d.finalUrl===p.url) && d.startTime===p.start && d.totalBytes===p.size && d.state==='in_progress')await api.downloads.cancel(p.id)
+        if(paused(d) && sameDownload(d,p))await api.downloads.cancel(p.id)
       }
       await forget(t)
       return {ok:true,note:'Hyper already has this download. No second copy was added.'}
     }
-    if(!result.ok || result.accepted!==true || result.token!==t){
+    if(result.ok!==true || result.accepted!==true || result.token!==t){
       await release(t)
-      await native({op:'abort',token:t})
       return {error:result.duplicate?'Already in Hyper. The browser kept this download.':'Hyper did not accept the request. The browser kept control.'}
     }
     await remember(t,{...p,phase:'accepted',later:choice==='later'})
     if(p.id!=null){
       const d=await current(p.id)
-      if(!d?.paused || d.state!=='in_progress'||d.url!==p.url||(d.finalUrl && d.finalUrl!==p.url)||d.startTime!==p.start||d.totalBytes!==p.size){
+      if(!paused(d)||!sameDownload(d,p)){
         await release(t);return {error:'Download changed. Kept in browser.'}
       }
       await api.downloads.cancel(p.id)
@@ -237,12 +373,33 @@ api.runtime.onInstalled.addListener(()=>{
   void recoverAll()
   api.contextMenus.removeAll().then(()=>api.contextMenus.create({
     id:'hyper',title:'Send link to Hyper',contexts:['link'],targetUrlPatterns:['http://*/*','https://*/*']
-  }))
+  })).then(()=>api.contextMenus.create({id:'advanced',title:'Hyper · Advanced link options',contexts:['link'],targetUrlPatterns:['http://*/*','https://*/*']}))
 })
 api.contextMenus.onClicked.addListener((info,tab)=>{
-  if(info.menuItemId==='hyper'&&!tab?.incognito)void offer({url:info.linkUrl,referrer:info.pageUrl},false)
+  if(['hyper','advanced'].includes(info.menuItemId)&&!tab?.incognito)return offer({url:info.linkUrl,referrer:info.pageUrl},false,info.menuItemId==='advanced')
 })
-api.downloads.onCreated.addListener(item=>offer(item,true))
+// MV3 cannot suspend the response. Both download events share one decision.
+// Hold filename determination (and thus completion) until takeover or fallback.
+// Always release Chromium's own filename, even after errors or cancellation.
+const offers=new Map()
+function intercept(item){
+  const active=offers.get(item.id)
+  if(active)return active
+  const record=candidates.get(item.url)
+  const name=item.filename||record?.name
+  const task=offer(name?{...item,filename:name}:item,true).finally(()=>offers.delete(item.id))
+  offers.set(item.id,task)
+  return task
+}
+api.downloads.onCreated.addListener(intercept)
+api.downloads.onDeterminingFilename.addListener((item,suggest)=>{
+  const active=offers.get(item.id)
+  if(!active && !candidates.has(item.url)){suggest();return}
+  const releaseName=()=>suggest()
+  const task=active||intercept(item)
+  task.then(releaseName,releaseName)
+  return true
+})
 api.windows.onRemoved.addListener(async id=>{
   const all=await api.storage.session.get(null)
   for(const [k,p] of Object.entries(all)){

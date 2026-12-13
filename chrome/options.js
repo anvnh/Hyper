@@ -1,7 +1,9 @@
 const api=globalThis.browser||chrome
 const el=id=>document.getElementById(id)
-const fields=['enabled','bypass','sites','include','exclude']
+const fields=['enabled','automatic','bypass','sites','include','exclude']
 async function check(){
+ const {lastDecision}=await api.storage.session.get('lastDecision')
+ el('decision').textContent=lastDecision?'Last download · '+lastDecision:''
  const r=await api.runtime.sendMessage({op:'status'}).catch(()=>({}))
  el('status').textContent=!r.ok?'Not connected · open Hyper to register the host':r.running?'Connected · Hyper is running':'Host installed · Hyper is closed'
  el('status').classList.toggle('warning',!r.ok)

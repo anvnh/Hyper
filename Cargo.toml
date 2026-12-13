@@ -33,7 +33,7 @@ sha2="0.10"
 same-file="1"
 percent-encoding="2"
 open="5"
-rfd="0.15"
+rfd={version="0.15",features=["common-controls-v6"]}
 chacha20poly1305 = "0.10"
 httpdate="1"
 tempfile="3"

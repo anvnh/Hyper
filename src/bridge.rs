@@ -45,8 +45,9 @@ impl Metadata {
 #[serde(tag="op",rename_all="lowercase",deny_unknown_fields)]
 enum Message {
     Ping {},
+    Prompt { site: String, name: String, size: Option<u64> },
     Probe {url:String, size:u64, etag:String},
-    Prepare { token:String, url:String, name:String, size:Option<u64>, meta:Metadata, etag:Option<String> },
+    Prepare { token:String, url:String, name:String, size:Option<u64>, meta:Metadata, etag:Option<String>, #[serde(default)] automatic:bool },
     Commit { token:String, later:bool },
     Abort { token:String },
 }
@@ -57,10 +58,42 @@ fn token_ok(t:&str) -> bool {
 
 // Check the same anonymous representation without a redirect or a session.
 // Never hold the SQLite write lock over a network round trip.
+fn public_query(url: &reqwest::Url) -> bool {
+    url.query_pairs().all(|(k,v)| {
+        matches!(k.to_ascii_lowercase().as_str(), "download"|"file"|"filename"|"version"|"v"|"arch"|"os"|"lang"|"mirror"|"format"|"id"|"release")
+            && v.len() <= 180 && v.chars().all(|c| c.is_alphanumeric() || "-._ /".contains(c))
+    })
+}
+
+fn prompt(db: &Connection, site: &str, name: &str, size: Option<u64>, running: bool) -> R<Value> {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+    ensure!(valid(site) && reqwest::Url::parse(site)?.origin().ascii_serialization() == site);
+    ensure!(name.len() <= 512 && !name.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')));
+    let folder = management::default_folder(db)?.or_else(|| db.query_row(
+        "SELECT value FROM browser_info WHERE key='folder'", [], |r| r.get::<_,String>(0)
+    ).ok().map(PathBuf::from));
+    let destination = folder.map(|path| path.display().to_string()).unwrap_or_else(|| "Downloads/Hyper".into());
+    let length = size.map(|n| format!("{:.2} MiB", n as f64 / 1048576.0)).unwrap_or_else(|| "Size unknown".into());
+    let now = if running { "Download now" } else { "Queue for next launch" };
+    let result = MessageDialog::new()
+        .set_title("Hyper · Download file")
+        .set_description(format!("{name}\n{length}\n\nFrom  {site}\nSave to  {destination}"))
+        .set_buttons(MessageButtons::YesNoCancelCustom(now.into(), "Download later".into(), "Cancel".into()))
+        .show();
+    let choice = match result {
+        MessageDialogResult::Yes => "now",
+        MessageDialogResult::No => "later",
+        MessageDialogResult::Custom(s) if s == now => "now",
+        MessageDialogResult::Custom(s) if s == "Download later" => "later",
+        _ => "cancel",
+    };
+    Ok(json!({"ok":true,"choice":choice,"running":running}))
+}
+
 pub(super) async fn verify(url:&str,size:u64,etag:&str)->R<()> {
     use reqwest::header::*;
     let parsed = reqwest::Url::parse(url)?;
-    ensure!(valid(url) && url.len()<=16384 && parsed.query().is_none() && parsed.fragment().is_none());
+    ensure!(valid(url) && url.len()<=16384 && public_query(&parsed) && parsed.fragment().is_none());
     ensure!(size>0 && size<=i64::MAX as u64 && (3..=258).contains(&etag.len()));
     ensure!(etag.starts_with('"') && etag.ends_with('"') && etag[1..etag.len()-1].bytes().all(|b| b==33 || (35..127).contains(&b)));
     let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
@@ -94,6 +127,13 @@ pub fn request(db:&mut Connection, raw:&[u8], running:bool) -> R<Value> {
     }
     let message:Message=serde_json::from_slice(raw)?;
     match &message {
+        Message::Prompt{site,name,size} => return prompt(db,site,name,*size,running),
+        Message::Prepare{automatic:true,etag,..} => {
+            ensure!(running && etag.is_some(), "Automatic downloads require Hyper");
+        }
+        _ => {}
+    }
+    match &message {
         Message::Probe{url,size,etag} | Message::Prepare{url,size:Some(size),etag:Some(etag),..} => {
             let rt=tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             rt.block_on(verify(url,*size,etag))?;
@@ -103,13 +143,14 @@ pub fn request(db:&mut Connection, raw:&[u8], running:bool) -> R<Value> {
     }
     let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let answer=match message {
+        Message::Prompt{..} => unreachable!(),
         Message::Probe{..}=>json!({"ok":true,"verified":true}),
         Message::Ping{} => {
             let folder=management::default_folder(&tx)?.or_else(||tx.query_row(
                 "SELECT value FROM browser_info WHERE key='folder'",[],|r|r.get::<_,String>(0)).ok().map(PathBuf::from));
             json!({"ok":true,"version":1,"running":running,"folder":folder})
         }
-        Message::Prepare{token,url,name,size,meta,etag} => {
+        Message::Prepare{token,url,name,size,meta,etag,..} => {
             ensure!(token_ok(&token) && size.unwrap_or(0)<=i64::MAX as u64, "Invalid request");
             let meta=meta.checked(&url)?;
             if etag.is_some(){ensure!(meta.cookie.is_empty() && meta.referer.is_empty());}

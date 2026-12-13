@@ -1,10 +1,11 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="stylesheet" href="hyper.css"><title>Hyper</title></head><body><h1>Hyper</h1><div id="status">Checking desktop connection…</div>
-<section><label><input id="enabled" type="checkbox"> Ask before sending downloads to Hyper</label>
+<p id="decision"></p><section><label><input id="enabled" type="checkbox"> Intercept eligible downloads with Hyper</label>
+<label><input id="automatic" type="checkbox"> Download verified files without asking when Hyper is running</label>
 <p>Optional site access verifies public GET responses. POST, private, signed and unverified downloads stay in the browser. Private windows, unsupported links and downloads that finish too quickly stay in the browser.</p>
 <label><input id="bypass" type="checkbox"> Keep the next matching download in this browser</label>
 <label>Excluded sites and their subdomains<input id="sites" placeholder="example.org, example.net"></label>
 <label>Only these extensions (blank for all)<input id="include" placeholder="zip, mp4, pdf"></label>
 <label>Excluded extensions<input id="exclude" placeholder="html, txt"></label></section>
 <button class="primary" id="save">Save rules</button> <button id="check">Check connection</button>
-<p id="notice" role="status"></p><small>Right-click a link to use Send link to Hyper at any time. Use Cancel or close the confirmation to keep a transfer in the browser.</small>
+<p id="notice" role="status"></p><small>Right-click a link to use Send link to Hyper at any time. Cancel stops the download. To download in the browser, select “Keep the next matching download in this browser” and save before clicking the link.</small>
 <script src="options.js"></script></body></html>

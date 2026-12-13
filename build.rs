@@ -77,9 +77,51 @@ fn icons() {
     write_asset("icon.ico", &ico);
 }
 
+// Windows can keep a running image mapped after its window is hidden.
+// Leave the process alone and free Cargo's output name for the next debug build.
+#[cfg(windows)]
+fn prepare_debug_output() {
+    use std::{env, fs, path::PathBuf};
+
+    if env::var("PROFILE").as_deref() != Ok("debug") {
+        return;
+    }
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let dir = root.join("target/debug");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if !out.starts_with(dir.join("build")) {
+        return;
+    }
+    let exe = dir.join("hyper-manager.exe");
+    if !fs::symlink_metadata(&exe).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    // Probe write access without truncating or touching executable contents.
+    let Err(error) = fs::OpenOptions::new().write(true).open(&exe) else {
+        return;
+    };
+    if !matches!(error.raw_os_error(), Some(5 | 32)) {
+        return;
+    }
+    // MoveFileW never replaces an existing backup.
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+    }
+    let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let from = wide(&exe);
+    let backup = dir.join(format!("hyper-manager-{}.running", std::process::id()));
+    let to = wide(&backup);
+    // Both UTF-16 buffers are NUL terminated and live through the call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        println!("cargo:warning=Could not move locked debug image: {}", std::io::Error::last_os_error());
+    }
+}
+
 fn main() {
     for path in [
-        "browser-test.cjs", "chrome/menu.js", "firefox/menu.js", "chrome/manifest.json", "firefox/manifest.json",
+        "src", "browser-test.cjs", "chrome/menu.js", "firefox/menu.js", "chrome/manifest.json", "firefox/manifest.json",
         "ui.tsx", "hooks.ts", "dialogs.tsx", "TransferRow.tsx", "utils.ts", "types.ts", "api.ts",
         "style.css",
         "button.tsx",
@@ -105,5 +147,7 @@ fn main() {
         .expect("npm build")
         .success());
     icons();
-    tauri_build::build()
+    tauri_build::build();
+    #[cfg(windows)]
+    prepare_debug_output();
 }

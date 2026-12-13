@@ -121,17 +121,22 @@ async fn scenario() -> R<String> {
 }
 
 pub async fn exercise() -> R<String> {
+    use anyhow::Context;
+    async fn stage<T>(name: &'static str, test: impl std::future::Future<Output=R<T>>) -> R<T> {
+        test.await.context(name)
+    }
     timeout(Duration::from_secs(28),async {
         let (message,policy,limits,integrity,checkpoint)=tokio::try_join!(
-            scenario(), policy_check(), limit_check(), integrity_check(), checkpoint_check()
+            stage("transfer", scenario()), stage("policy", policy_check()), stage("limits", limit_check()),
+            stage("integrity", integrity_check()), stage("checkpoints", checkpoint_check())
         )?;
         #[cfg(all(debug_assertions, not(test)))]
-        let crash = process_restart().await?;
+        let crash = process_restart().await.context("process_restart")?;
         #[cfg(any(not(debug_assertions), test))]
         let crash = "subprocess check runs in debug desktop capture";
-        let times = benchmark().await?;
-        let bridge_report = browser_check().await?;
-        let management = management_check().await?;
+        let times = benchmark().await.context("benchmark")?;
+        let bridge_report = browser_check().await.context("browser_check")?;
+        let management = management_check().await.context("management_check")?;
         Ok(format!("8 MiB loopback ms {times:?}; {message}; {policy}; {limits}; {integrity}; {checkpoint}; {crash}; {management}; {bridge_report}"))
     }).await?
 }
@@ -637,12 +642,13 @@ async fn pipe_check() -> R<()> {
 async fn browser_check() -> R<&'static str> {
     registration::verify()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let site = format!("http://{}/test", listener.local_addr()?);
+    let site = format!("http://{}/test?download=1&version=42", listener.local_addr()?);
+    ensure!(bridge::verify("https://example.invalid/test?token=secret",5,"\"v1\"").await.is_err());
     for (tag, expected) in [("v1",true),("v2",false)] {
         let url = site.clone();
         let check = tokio::spawn(async move { bridge::verify(&url,5,"\"v1\"").await });
         let (mut socket, req) = timeout(Duration::from_secs(6),receive(&listener)).await??;
-        ensure!(req.contains("range: bytes=0-0") && req.contains("if-match:"));
+        ensure!(req.contains("/test?download=1&version=42") && req.contains("range: bytes=0-0") && req.contains("if-match:"));
         socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nETag: \"{tag}\"\r\nContent-Length: 1\r\n\r\na").as_bytes()).await?;
         ensure!(check.await?.is_ok() == expected);
     }
