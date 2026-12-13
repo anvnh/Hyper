@@ -1,7 +1,7 @@
 import React from "react";
 import { CheckCircle2, Loader2, RotateCw, Pause, Play, MoreHorizontal } from "lucide-react";
 import { Button } from "./button";
-import { canResume, eta, explain, fmt, match, speedText } from "./utils";
+import { canResume, eta, explain, fmt, match, percentDone, restartNotice, speedText } from "./utils";
 import type { Job, Menu } from "./types";
 
 export const TransferRow = React.memo(function TransferRow({
@@ -50,12 +50,7 @@ export const TransferRow = React.memo(function TransferRow({
         : active || finalizing
           ? "bg-teal-600"
           : "bg-slate-300";
-  const percent =
-    complete || finalizing || j.status === "Deleted"
-      ? 100
-      : j.size
-        ? Math.min(99, Math.floor((100 * j.done) / j.size))
-        : null;
+  const percent = percentDone(j);
   return (
     <div
       key={j.id}
@@ -95,7 +90,7 @@ export const TransferRow = React.memo(function TransferRow({
               "inline-flex gap-1 items-center font-semibold " + color
             }
           >
-            {finalizing && (
+            {(finalizing || j.status === "Pausing") && (
               <Loader2 className="w-4 h-4 animate-spin" />
             )}
             {complete && <CheckCircle2 className="w-4 h-4" />}
@@ -110,6 +105,9 @@ export const TransferRow = React.memo(function TransferRow({
         )}
         {scheduled && (
           <small>{new Date(j.at * 1000).toLocaleString()}</small>
+        )}
+        {j.resumable === false && (
+          <p className="text-xs text-amber-800 mt-1">{restartNotice(j)}</p>
         )}
         {failed && (
           <div
@@ -159,7 +157,7 @@ export const TransferRow = React.memo(function TransferRow({
           <Button
             variant="outline"
             className="w-8 h-8 p-0"
-            title={failed ? "Retry" : running ? "Pause" : "Resume"}
+            title={failed ? "Retry" : running ? "Pause" : j.resumable === false ? "Restart" : "Resume"}
             onClick={() =>
               act(failed ? "retry" : running ? "pause" : "resume", [
                 j,

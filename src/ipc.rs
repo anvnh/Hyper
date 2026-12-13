@@ -49,7 +49,7 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
             s.wake.notify_one();
         }
         "hold" | "release" => {
-            let snapshot = selected(&s.db.lock().unwrap(), "WHERE state IN ('Held','Queued','Downloading')")?;
+            let snapshot = selected(&s.db.lock().unwrap(), "WHERE state IN ('Held','Queued','Downloading','Pausing')")?;
             for job in snapshot {
                 if Some(job.queue.as_str()) == arg.as_str() {
                     s.update(job.id, if op == "hold" { "Held" } else { "Release" })?;

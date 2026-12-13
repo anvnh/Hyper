@@ -1,8 +1,29 @@
 use super::*;
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub(super) enum PauseTarget {
+    #[default]
+    Paused,
+    Held,
+    Released,
+}
+
+// Called only after joining the transfer, or on startup with the desktop lock.
+pub(super) fn finish_pause(db: &Connection, job: &mut Job) -> R<()> {
+    job.status = match std::mem::take(&mut job.pause_target) {
+        PauseTarget::Paused => "Paused",
+        PauseTarget::Held => "Held",
+        PauseTarget::Released => "Queued",
+    }
+    .into();
+    save(db, job)
+}
+
 pub(super) fn recover(db: &Connection) -> R<()> {
-    for mut job in selected(db, "WHERE state IN ('Downloading','Finalizing')")? {
-        if matches!(job.status.as_str(), "Downloading" | "Finalizing") {
+    for mut job in selected(db, "WHERE state IN ('Downloading','Pausing','Finalizing')")? {
+        if job.status == "Pausing" {
+            finish_pause(db, &mut job)?;
+        } else if matches!(job.status.as_str(), "Downloading" | "Finalizing") {
             job.status = "Queued".into();
             save(db, &job)?;
         }
@@ -111,6 +132,16 @@ pub(super) fn database(path: PathBuf) -> R<Connection> {
          INSERT INTO prefs SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM prefs);",
     )?;
     let tx = db.unchecked_transaction()?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('segments') WHERE name='prefix_len')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "ALTER TABLE segments ADD COLUMN prefix_len INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE segments ADD COLUMN prefix_digest TEXT;",
+        )?;
+    }
     if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='state')", [], |r| r.get::<_,bool>(0))? {
         tx.execute_batch("ALTER TABLE jobs ADD COLUMN state TEXT;
                           ALTER TABLE jobs ADD COLUMN due INTEGER;
@@ -140,17 +171,69 @@ pub(super) fn read(db: &Connection, id: i64) -> R<Job> {
     vault::decode(db,&data)
 }
 
+// Only the owner of this range can advance it. Read the latest job inside
+// the transaction so sibling checkpoints and a pending pause are preserved.
+pub(super) fn checkpoint_range(
+    db: &mut Connection,
+    id: i64,
+    start: u64,
+    end: u64,
+    previous: u64,
+    length: u64,
+    digest: &str,
+) -> R<()> {
+    let tx = db.transaction()?;
+    let mut job = read(&tx, id)?;
+    anyhow::ensure!(
+        matches!(job.status.as_str(), "Downloading" | "Pausing"),
+        engine::Stopped
+    );
+    anyhow::ensure!(
+        start < end && end <= job.size && previous < length && length <= end - start,
+        "Invalid checkpoint offset"
+    );
+    let complete = length == end - start;
+    let changed = tx.execute(
+        "UPDATE segments SET digest=?, prefix_len=?, prefix_digest=?
+         WHERE job=? AND start=? AND end=? AND digest IS NULL AND prefix_len=?",
+        rusqlite::params![
+            complete.then_some(digest),
+            if complete { 0 } else { length },
+            (!complete).then_some(digest),
+            id,
+            start,
+            end,
+            previous,
+        ],
+    )?;
+    anyhow::ensure!(changed == 1, "Checkpoint conflict");
+    job.done += length - previous;
+    anyhow::ensure!(job.done <= job.size, "Invalid checkpoint total");
+    save(&tx, &job)?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl App {
     pub(super) fn update(&self, id: i64, target: &str) -> R<()> {
         let db = self.db.lock().unwrap();
         let mut job = read(&db, id)?;
+        if job.status == "Pausing" && job.pause_target != PauseTarget::Paused {
+            match target {
+                "Release" => job.pause_target = PauseTarget::Released,
+                "Held" => job.pause_target = PauseTarget::Held,
+                _ => return Ok(()),
+            }
+            return save(&db, &job);
+        }
         let allowed = match target {
-            "Queued" => matches!(job.status.as_str(), "Review" | "Paused" | "Held")
-                || job.status.starts_with("Failed"),
+            "Queued" => {
+                matches!(job.status.as_str(), "Review" | "Paused" | "Held")
+                    || job.status.starts_with("Failed")
+            }
             "Paused" | "Held" => matches!(job.status.as_str(), "Downloading" | "Queued"),
             "Release" => job.status == "Held",
-            _ => target.starts_with("Failed")
-                && matches!(job.status.as_str(), "Downloading" | "Finalizing"),
+            _ => false,
         };
         if !allowed {
             return Ok(());
@@ -158,10 +241,29 @@ impl App {
         if target == "Queued" {
             job.at = 0;
         }
-        job.status = if target == "Release" { "Queued" } else { target }.into();
+        let stopping = job.status == "Downloading" && matches!(target, "Paused" | "Held");
+        job.status = if stopping {
+            job.pause_target = if target == "Held" {
+                PauseTarget::Held
+            } else {
+                PauseTarget::Paused
+            };
+            "Pausing"
+        } else if target == "Release" {
+            "Queued"
+        } else {
+            target
+        }
+        .into();
         save(&db, &job)?;
-        if matches!(target, "Paused" | "Held") {
-            if let Some(w) = self.active.lock().unwrap().get(&id).and_then(|w| w.upgrade()) {
+        if stopping {
+            if let Some(w) = self
+                .active
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|w| w.upgrade())
+            {
                 w.cancel.cancel();
             }
         }
@@ -171,8 +273,16 @@ impl App {
 
     pub(super) fn checkpoint(&self, job: &Job) -> R<()> {
         let db = self.db.lock().unwrap();
-        let current: String = db.query_row("SELECT state FROM jobs WHERE id=?", [job.id], |r| r.get(0))?;
-        let expected = if job.status == "Complete" { "Finalizing" } else { "Downloading" };
+        let current: String =
+            db.query_row("SELECT state FROM jobs WHERE id=?", [job.id], |r| r.get(0))?;
+        if current == "Pausing" {
+            anyhow::bail!(engine::Stopped);
+        }
+        let expected = if job.status == "Complete" {
+            "Finalizing"
+        } else {
+            "Downloading"
+        };
         anyhow::ensure!(current == expected, "Job no longer active");
         save(&db, job)
     }

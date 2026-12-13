@@ -6,6 +6,7 @@ export type Job = {
   status: string;
   done: number;
   size: number;
+  resumable: boolean | null;
   queue: string;
   at: number;
 };
@@ -19,7 +20,6 @@ export type Progress = Job & {
   speed: number;
   connections: number;
   limit: number;
-  resumable: boolean | null;
   segments: [number, number, boolean][];
   page: number;
   pages: number;

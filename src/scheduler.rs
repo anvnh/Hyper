@@ -33,7 +33,8 @@ async fn download(w: Arc<Worker>, id: i64, cfg: Settings) -> R<()> {
         let width = (cfg.connections >> attempt).max(1);
         match engine::transfer(w.clone(), job, width).await {
             Ok(()) => return Ok(()),
-            Err(_) if w.cancel.is_cancelled() => return Ok(()),
+            Err(e) if w.cancel.is_cancelled() && e.is::<engine::Stopped>() => return Ok(()),
+            Err(e) if w.cancel.is_cancelled() => return Err(e),
             Err(e) if attempt == cfg.retries || !network::retryable(&e) => return Err(e),
             Err(_) => {
                 tokio::select! {
@@ -76,12 +77,7 @@ pub(super) async fn run(s: Shared) {
                     Err(e) => (e.id(), Err(e.into())),
                 };
                 if let Some(id) = ids.remove(&task) {
-                    if let Err(e) = outcome {
-                        if let Err(db_error) = s.update(id, &format!("Failed · {e:#}")) {
-                            eprintln!("Could not record failure for {id}: {db_error}");
-                        }
-                    }
-                    if let Err(e) = management::joined(&s, id) {
+                    if let Err(e) = management::joined(&s, id, outcome) {
                         eprintln!("Job cleanup failed for {id}: {e}");
                     }
                 }

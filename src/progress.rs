@@ -13,8 +13,8 @@ pub(super) struct Live {
 }
 
 impl Live {
-    pub fn stream(&self, start: u64) -> Arc<AtomicU64> {
-        let counter = Arc::new(AtomicU64::new(0));
+    pub fn stream(&self, start: u64, prefix: u64) -> Arc<AtomicU64> {
+        let counter = Arc::new(AtomicU64::new(prefix));
         self.streams.lock().unwrap().insert(start, counter.clone());
         counter
     }
@@ -62,7 +62,7 @@ pub(super) fn set_limit(s: &Shared, id: i64, kib: u64) -> R<()> {
 pub(super) struct Feed {
     key: Option<(i64, u64, usize)>,
     base: Value,
-    parts: Vec<(u64, u64, bool)>,
+    parts: Vec<(u64, u64, u64, bool)>,
     plan: Option<(i64, usize)>,
     last: Option<Instant>,
 }
@@ -94,28 +94,18 @@ impl Feed {
         let pages = count.div_ceil(PAGE);
         let page = page.min(pages.saturating_sub(1));
         let mut q = db.prepare_cached(
-            "SELECT start,end-start,digest IS NOT NULL FROM segments
+            "SELECT start,end-start,prefix_len,digest IS NOT NULL FROM segments
             WHERE job=?1 ORDER BY start LIMIT ?2 OFFSET ?3",
         )?;
         self.parts = q
             .query_map(rusqlite::params![id, PAGE, page * PAGE], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
         row["limit"] = json!(rate);
         row["page"] = json!(page);
         row["pages"] = json!(pages);
         row["count"] = json!(count);
-        row["resumable"] = if count > 0 && !job.tag.is_empty() && !job.resource.is_empty() {
-            json!(true)
-        } else if job.size > 0
-            && matches!(job.status.as_str(), "Downloading" | "Paused" | "Held")
-            && job.expected.is_none()
-        {
-            json!(false)
-        } else {
-            Value::Null
-        };
         self.base = row;
         Ok(())
     }
@@ -163,18 +153,15 @@ impl Feed {
             .map_or(0, |w| w.live.connections.load(Relaxed)));
         if let Some(w) = &worker {
             frame["done"] = json!(w.bytes.load(Relaxed));
-            if w.single.load(Relaxed) {
-                frame["resumable"] = json!(false);
-            }
         }
         let streams = worker.as_ref().map(|w| w.live.streams.lock().unwrap());
         let mut pieces = Vec::with_capacity(self.parts.len());
-        for &(start, size, saved) in &self.parts {
+        for &(start, size, prefix, saved) in &self.parts {
             let current = streams.as_ref().and_then(|m| m.get(&start));
             let done = if saved {
                 size
             } else {
-                current.map_or(0, |n| n.load(Relaxed).min(size))
+                current.map_or(prefix, |n| n.load(Relaxed)).min(size)
             };
             pieces.push(json!([done, size, saved]));
         }
@@ -213,7 +200,7 @@ mod tests {
         job.size = (PAGE + 1) as u64;
         save(&db, &job)?;
         for i in 0..=PAGE {
-            db.execute("INSERT INTO segments VALUES(1,?,?+1,NULL)", [i, i])?;
+            db.execute("INSERT INTO segments(job,start,end) VALUES(1,?,?+1)", [i, i])?;
         }
         let state = App::new(db, dir.path().into(), 0, None)?;
         set_limit(&state, 1, 384)?;

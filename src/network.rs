@@ -110,27 +110,42 @@ impl Limiter {
         }
     }
 
-    pub async fn wait(&self, len: usize, cancel: &CancellationToken) -> R<()> {
-        if self.kib.load(Relaxed) == 0 { return Ok(()); }
-        let mut clock = tokio::select! {
-            _ = cancel.cancelled() => bail!("Stopped"),
-            clock = self.clock.lock() => clock,
-        };
+    async fn wait(&self, len: usize) {
+        if self.kib.load(Relaxed) == 0 {
+            return;
+        }
+        let mut clock = self.clock.lock().await;
         loop {
             let changed = self.changed.notified();
             let rate = self.kib.load(Relaxed);
-            if rate != clock.0 { *clock = (rate, Instant::now()); }
-            if rate == 0 { return Ok(()); }
+            if rate != clock.0 {
+                *clock = (rate, Instant::now());
+            }
+            if rate == 0 {
+                return;
+            }
             if clock.1 > Instant::now() {
                 tokio::select! {
-                    _ = cancel.cancelled() => bail!("Stopped"),
                     _ = changed => continue,
                     _ = tokio::time::sleep_until(clock.1) => {}
                 }
             }
-            clock.1 = clock.1.max(Instant::now()) + Duration::from_secs_f64(len as f64 / (rate as f64 * 1024.0));
-            return Ok(());
+            clock.1 = clock.1.max(Instant::now())
+                + Duration::from_secs_f64(len as f64 / (rate as f64 * 1024.0));
+            return;
         }
+    }
+}
+
+// The stream cancels this entire wait before accepting the next chunk.
+pub async fn pace(w: &Worker, len: usize) {
+    w.limit.wait(len).await;
+    let rate = w.rate.load(Relaxed);
+    if rate > 0 {
+        let mut clock = w.clock.lock().await;
+        let next = (*clock).max(Instant::now());
+        tokio::time::sleep_until(next).await;
+        *clock = next + Duration::from_secs_f64(len as f64 / (rate as f64 * 1024.0));
     }
 }
 

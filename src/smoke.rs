@@ -719,7 +719,7 @@ async fn browser_check() -> R<&'static str> {
     {
         let db=state.db.lock().unwrap();
         save(&db,&expired)?;
-        db.execute("INSERT INTO segments VALUES(1,0,5,?)",[digest(b"wrong")])?;
+        db.execute("INSERT INTO segments(job,start,end,digest) VALUES(1,0,5,?)",[digest(b"wrong")])?;
     }
     let new_url=format!("{final_url}?signature=new");
     ipc::handle(&state,"refresh",json!({"id":1,"url":new_url,"meta":{"accept":"application/octet-stream"}}))?;
@@ -742,6 +742,215 @@ async fn browser_check() -> R<&'static str> {
     }
     runner.abort();
     Ok("native manifests, duplicate/invalid requests, encryption, synthetic authorization, redirect isolation and expired link replacement passed")
+}
+
+#[cfg(test)]
+#[test]
+fn migrate_segment_checkpoints() -> R<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("old.sqlite");
+    let old = Connection::open(&path)?;
+    old.execute_batch(
+        "CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,data TEXT);
+         CREATE TABLE segments(job INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,
+             digest TEXT,PRIMARY KEY(job,start));
+         INSERT INTO segments VALUES(1,0,3,'saved'),(1,3,6,NULL);",
+    )?;
+    let legacy = json!({
+        "id":1, "url":"https://example.invalid/old", "name":"old", "status":"Paused",
+        "at":0, "queue":"Main", "size":6, "done":3, "tag":"\"v\"",
+        "resource":"https://example.invalid/old"
+    });
+    old.execute("INSERT INTO jobs(data) VALUES(?)", [legacy.to_string()])?;
+    drop(old);
+    for _ in 0..2 {
+        let db = database(path.clone())?;
+        let job = read(&db, 1)?;
+        ensure!(job.done == 3 && job.status == "Paused" && !job.restart_required);
+        let rows: u64 = db.query_row(
+            "SELECT count(*) FROM segments WHERE job=1 AND prefix_len=0 AND prefix_digest IS NULL
+             AND ((start=0 AND digest='saved') OR (start=3 AND digest IS NULL))",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(rows == 2);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_pause_checkpoint_is_not_reported_as_paused() -> R<()> {
+    timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+        std::fs::create_dir(dir.path().join("Hyper"))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/test", listener.local_addr()?);
+        let s = open(dir.path())?;
+        enqueue(&mut s.db.lock().unwrap(), &url, 0, "Main", false)?;
+        let task = tokio::spawn(run(s.clone()));
+        let (mut probe, _) = receive(&listener).await?;
+        probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/10\r\nETag: \"v\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\na").await?;
+        let (mut stream, _) = receive(&listener).await?;
+        stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nETag: \"v\"\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc").await?;
+        while history::page(&s, json!({}))?["jobs"][0]["done"] != 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        s.db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_checkpoint BEFORE UPDATE ON jobs
+             WHEN OLD.state='Pausing' AND NEW.state='Pausing'
+             BEGIN SELECT RAISE(ABORT,'checkpoint test'); END;",
+        )?;
+        ipc::handle(&s, "pause", json!(1))?;
+        let job = status(&s, 1, "Failed").await?;
+        ensure!(job.status.contains("checkpoint test") && job.done == 0);
+        let frame = progress::Feed::default().sample(&s, 1, 0)?.unwrap();
+        ensure!(frame["segments"] == json!([[0, 10, false]]));
+        task.abort();
+        Ok(())
+    }).await?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn partial_ranges_survive_pause_and_reopen() -> R<()> {
+    timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+        std::fs::create_dir(dir.path().join("Hyper"))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/partial", listener.local_addr()?);
+        let data: Vec<u8> = (0..2 * BLOCK).map(|i| (i % 251) as u8).collect();
+        let mut saved = [0u64; 2];
+        // Stop twice with two incomplete ranges. Include both a sub-buffer
+        // prefix and a range spanning a flushed batch plus a buffered tail.
+        for (pass, lengths) in [[12345, 310003], [67891, 329501], [BLOCK, BLOCK]]
+            .into_iter().enumerate()
+        {
+            let s = open(dir.path())?;
+            if pass == 0 {
+                enqueue(&mut s.db.lock().unwrap(), &url, 0, "Main", false)?;
+            } else {
+                let job = read(&s.db.lock().unwrap(), 1)?;
+                ensure!(job.status == "Paused" && job.done == saved.iter().sum::<u64>());
+                let main = history::page(&s, json!({"tab":3}))?;
+                let frame = progress::Feed::default().sample(&s, 1, 0)?.unwrap();
+                ensure!(main["jobs"][0]["done"] == job.done && frame["done"] == job.done);
+                ensure!(frame["segments"] == json!([[saved[0], BLOCK, false], [saved[1], BLOCK, false]]));
+                if pass == 2 {
+                    // Only the damaged prefix must be fetched again.
+                    let mut file = std::fs::OpenOptions::new().write(true).open(job.partial(&s.folder))?;
+                    std::io::Write::write_all(&mut file, &[255])?;
+                    saved[0] = 0;
+                }
+                ipc::handle(&s, "resume", json!(1))?;
+            }
+            let scheduler = tokio::spawn(run(s.clone()));
+            let (mut probe, request) = receive(&listener).await?;
+            ensure!(request.contains("range: bytes=0-0\r\n"));
+            probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2097152\r\nETag: \"v\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\n\0").await?;
+            let mut held = Vec::new();
+            let mut seen = [false; 2];
+            for _ in 0..2 {
+                let (mut stream, request) = receive(&listener).await?;
+                ensure!(request.contains("if-range: \"v\"\r\n"));
+                let index = (0..2).find(|&i| {
+                    let base = i as u64 * BLOCK;
+                    request.contains(&format!("range: bytes={}-{}\r\n", base + saved[i], base + BLOCK - 1))
+                }).ok_or_else(|| anyhow::anyhow!("Incorrect resumed range on pass {pass}"))?;
+                ensure!(!seen[index]);
+                seen[index] = true;
+                let base = index as u64 * BLOCK;
+                let start = base + saved[index];
+                let end = base + BLOCK - 1;
+                let header = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/2097152\r\nETag: \"v\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", end + 1 - start);
+                stream.write_all(header.as_bytes()).await?;
+                stream.write_all(&data[start as usize..(base + lengths[index]) as usize]).await?;
+                held.push(stream);
+            }
+            if pass < 2 {
+                let total = lengths.iter().sum::<u64>();
+                while history::page(&s, json!({}))?["jobs"][0]["done"] != total {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                ipc::handle(&s, "pause", json!(1))?;
+                // No await on the single-thread runtime until both views have
+                // observed the request and a premature resume has been refused.
+                ipc::handle(&s, "resume", json!(1))?;
+                ensure!(history::page(&s, json!({"tab":1}))?["jobs"][0]["status"] == "Pausing");
+                ensure!(progress::Feed::default().sample(&s, 1, 0)?.unwrap()["status"] == "Pausing");
+                let mut job = status(&s, 1, "Paused").await?;
+                ensure!(s.active.lock().unwrap().is_empty() && job.done == total);
+                let bytes = std::fs::read(job.partial(&s.folder))?;
+                let db = s.db.lock().unwrap();
+                for i in 0..2 {
+                    let base = i as u64 * BLOCK;
+                    let (len, hash): (u64, String) = db.query_row(
+                        "SELECT prefix_len,prefix_digest FROM segments WHERE job=1 AND start=? AND digest IS NULL",
+                        [base], |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let span = base as usize..(base + len) as usize;
+                    ensure!(len == lengths[i] && bytes[span.clone()] == data[span.clone()]);
+                    ensure!(hash == digest(&data[span]));
+                    saved[i] = len;
+                }
+                if pass == 1 {
+                    // Crash after the checkpoints but before the scheduler joined.
+                    job.status = "Pausing".into();
+                    save(&db, &job)?;
+                }
+            } else {
+                let job = status(&s, 1, "Complete").await?;
+                ensure!(job.digest == digest(&data));
+                ensure!(std::fs::read(job.destination(&s.folder)?)? == data);
+            }
+            scheduler.abort();
+            let _ = scheduler.await;
+        }
+        Ok(())
+    }).await?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn non_resumable_pause_requires_restart() -> R<()> {
+    timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+        std::fs::create_dir(dir.path().join("Hyper"))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/single", listener.local_addr()?);
+        let s = open(dir.path())?;
+        enqueue(&mut s.db.lock().unwrap(), &url, 0, "Main", false)?;
+        ensure!(history::page(&s, json!({}))?["jobs"][0]["resumable"].is_null());
+        let task = tokio::spawn(run(s.clone()));
+        let (mut socket, _) = receive(&listener).await?;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+            .await?;
+        while history::page(&s, json!({}))?["jobs"][0]["done"] != 3 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        ipc::handle(&s, "pause", json!(1))?;
+        ensure!(status(&s, 1, "Paused").await?.done == 0);
+        task.abort();
+        let _ = task.await;
+        drop(s);
+        let s = open(dir.path())?;
+        let frame = progress::Feed::default().sample(&s, 1, 0)?.unwrap();
+        ensure!(frame["done"] == 0 && frame["resumable"] == false);
+        ensure!(history::page(&s, json!({}))?["jobs"][0]["resumable"] == false);
+        ipc::handle(&s, "resume", json!(1))?;
+        let task = tokio::spawn(run(s.clone()));
+        let (mut socket, req) = receive(&listener).await?;
+        ensure!(req.contains("range: bytes=0-0\r\n"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+            .await?;
+        let job = status(&s, 1, "Complete").await?;
+        ensure!(std::fs::read(job.destination(&s.folder)?)? == b"hello");
+        task.abort();
+        Ok(())
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -796,7 +1005,10 @@ async fn progress_windows() -> R<()> {
     ensure!(second["limit"] == 1024 && second["status"] == "Downloading");
     ensure!(s.active.lock().unwrap().len() == 2);
     handle(&s, "pause", json!(1))?;
+    let saved = status(&s, 1, "Paused").await?;
+    ensure!(saved.done > 0 && saved.done < BLOCK);
     let paused = feed.sample(&s, 1, 0)?.unwrap();
+    ensure!(paused["done"] == saved.done);
     ensure!(paused["status"] == "Paused" && paused["connections"] == 0 && paused["speed"] == 0.0);
     ensure!(feed.sample(&s, 1, 0)?.is_none());
     drop(feed);

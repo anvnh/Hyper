@@ -34,16 +34,25 @@ impl Cache {
 pub(super) fn display(s:&App, j:&Job) -> Value {
     let site = reqwest::Url::parse(&j.url)
         .map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+    let resumable = if !j.digest.is_empty() || matches!(j.status.as_str(), "Cancelled" | "Deleted") {
+        None
+    } else if j.restart_required {
+        Some(false)
+    } else if !j.tag.is_empty() && !j.resource.is_empty() {
+        Some(true)
+    } else {
+        None
+    };
     json!({
         "id": j.id, "url": site, "name": j.name, "queue": j.queue,
         "status": j.status, "at": j.at, "done": j.done, "size": j.size,
-        "directory": j.directory.as_ref().unwrap_or(&s.folder)
+        "directory": j.directory.as_ref().unwrap_or(&s.folder), "resumable": resumable
     })
 }
 
 fn category(state: &str, due: u64, time: u64) -> usize {
     match state {
-        "Downloading" | "Finalizing" => 1,
+        "Downloading" | "Pausing" | "Finalizing" => 1,
         "Queued" if due > time => 2,
         "Paused" | "Held" => 3,
         "Complete" => 4,
@@ -80,7 +89,7 @@ pub(super) fn page(s: &Shared, arg: Value) -> R<Value> {
         while let Some(row) = rows.next()? {
             queues.insert(cache.label(&tx,s,row.get(0)?,row.get(1)?)?.2.clone());
         }
-        let filter = ["1","state IN ('Downloading','Finalizing')","state='Queued' AND due>?1",
+        let filter = ["1","state IN ('Downloading','Pausing','Finalizing')","state='Queued' AND due>?1",
             "state IN ('Paused','Held')","state='Complete'","state='Failed'","state='Queued' AND due<=?1"][tab];
         let sql = format!("SELECT id,rev FROM jobs WHERE ?1 IS NOT NULL AND {filter} ORDER BY id");
         if query.is_empty() {

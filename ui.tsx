@@ -146,7 +146,9 @@ function App() {
         {single && option("refresh", "Refresh download link…", j=>canResume(j)||j.status.startsWith("Failed"))}
         {single && option("copy", "Copy download URL", () => true)}
         {option("pause", "Pause", canPause)}
-        {option("resume", "Resume", canResume)}
+        {option("resume", list.some(j => canResume(j) && j.resumable === false)
+          ? list.some(j => canResume(j) && j.resumable !== false) ? "Resume or restart" : "Restart"
+          : "Resume", canResume)}
         {single &&
           option("retry", "Retry download", (j) =>
             j.status.startsWith("Failed"),

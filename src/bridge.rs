@@ -213,6 +213,7 @@ pub fn refresh(s:&App, arg:Value) -> R<()> {
     ensure!(!selected(&db,"WHERE state NOT IN ('Complete','Cancelled','Deleted','Failed')")?.iter().any(|other|other.id!=id && !terminal(other) && other.url==url),"Link already in queue");
     if j.original.is_empty() {j.original=j.url.clone();}
     j.expected=None;
+    j.restart_required=false;
     j.url=url.to_owned();
     j.meta=meta;
     j.status="Paused".into();

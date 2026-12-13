@@ -8,7 +8,7 @@ import { Button } from "./button";
 import { Confirm } from "./dialogs";
 import { useProgress, type Sample } from "./hooks";
 import type { Progress } from "./types";
-import { canCancel, canPause, canResume, eta, explain, fmt, speedText } from "./utils";
+import { canCancel, canPause, canResume, eta, explain, fmt, percentDone, restartNotice, speedText } from "./utils";
 import "./style.css";
 
 function SpeedGraph({ samples }: { samples: Sample[] }) {
@@ -88,10 +88,10 @@ function DownloadWindow() {
   const active = job.status === "Downloading";
   const failed = job.status.startsWith("Failed");
   const paused = ["Paused", "Held"].includes(job.status);
-  const percent = complete ? 100 : job.size ? Math.min(100, Math.floor(job.done * 100 / job.size)) : null;
+  const percent = percentDone(job);
   const remaining = active && job.speed > 0 && job.size > job.done
     ? eta((job.size - job.done) / job.speed) : "—";
-  const resume = job.resumable === true ? "Supported" : job.resumable === false ? "Restarts" : "Unknown";
+  const resume = job.resumable === true ? "Supported" : job.resumable === false ? "Unavailable" : "Unknown";
   const Icon = complete ? CheckCircle2 : paused ? Pause : ArrowDownToLine;
   const ink = failed ? "text-red-700" : paused ? "text-amber-800" : "text-teal-800";
   const tint = failed ? "bg-red-50" : paused ? "bg-amber-50" : "bg-teal-50";
@@ -124,6 +124,7 @@ function DownloadWindow() {
             <span className="font-semibold text-teal-700">{speedText(job.speed)}</span>
             <span className="text-xs text-slate-500">{complete ? "File saved" : "Resume · " + resume}</span>
           </div>
+          {job.resumable === false && <p className="mt-2 text-xs text-amber-800">{restartNotice(job)}</p>}
           {failed && <p className="mt-2 text-sm break-words text-red-700">{explain(job.status)}</p>}
           <div className="mt-3 pt-3 border-t">
             <button className="flex items-center justify-between w-full font-medium text-slate-600"
@@ -170,7 +171,7 @@ function DownloadWindow() {
           </>}
           {canPause(job) && <Button disabled={pending} onClick={() => run("pause")}><Pause />Pause</Button>}
           {(canResume(job) || failed) && <Button disabled={pending} onClick={() => run(failed ? "retry" : "resume")}>
-            {failed ? <RotateCw /> : <Play />}{failed ? "Retry" : "Resume"}
+            {failed ? <RotateCw /> : <Play />}{failed ? "Retry" : job.resumable === false ? "Restart" : "Resume"}
           </Button>}
         </div>
       </footer>

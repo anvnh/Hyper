@@ -46,6 +46,8 @@ struct Job {
     #[serde(default)] custom_name: bool,
     #[serde(default)] partial_key: String,
     status: String,
+    #[serde(default)] pause_target: PauseTarget,
+    #[serde(default)] restart_required: bool,
     at: u64,
     queue: String,
     done: u64,

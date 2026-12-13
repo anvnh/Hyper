@@ -31,7 +31,7 @@ export const tabs = [
 export const match = (j: Job, i: number) =>
   [
     true,
-    ["Downloading", "Finalizing"].includes(j.status),
+    ["Downloading", "Pausing", "Finalizing"].includes(j.status),
     j.status === "Queued" && j.at > Date.now() / 1000,
     ["Paused", "Held"].includes(j.status),
     j.status === "Complete",
@@ -42,6 +42,14 @@ export const busy = (j: Job) =>
   ["Finalizing", "Removing", "Cancelling"].includes(j.status);
 export const canPause = (j: Job) => ["Downloading", "Queued"].includes(j.status);
 export const canResume = (j: Job) => ["Paused", "Held", "Review"].includes(j.status);
+export const percentDone = (j: Job) =>
+  ["Complete", "Finalizing", "Deleted"].includes(j.status)
+    ? 100
+    : j.size ? Math.min(100, Math.floor(100 * j.done / j.size)) : null;
+export const restartNotice = (j: Job) =>
+  j.status === "Downloading"
+    ? "This download can’t resume. Pausing will require a restart from the beginning."
+    : "This download can’t resume. Restart from the beginning.";
 export const canCancel = (j: Job) =>
   !busy(j) && !["Complete", "Deleted", "Cancelled"].includes(j.status);
 export function explain(status: string) {
