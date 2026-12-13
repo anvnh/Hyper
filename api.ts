@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { Model } from "./types";
+import type { Model, Progress } from "./types";
 
 export const action = <T = void>(op: string, arg: unknown = null) =>
   invoke<T>("action", { op, arg });
@@ -10,6 +10,12 @@ export function subscribe(receive: (value: Update) => void) {
   const events = new Channel<Update>();
   events.onmessage = receive;
   return invoke("subscribe", { events });
+}
+
+export function subscribeProgress(receive: (value: Progress) => void) {
+  const events = new Channel<Progress>();
+  events.onmessage = receive;
+  return invoke("subscribe_progress", { events });
 }
 
 let shooting = false;

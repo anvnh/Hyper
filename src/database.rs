@@ -116,7 +116,11 @@ pub(super) fn database(path: PathBuf) -> R<Connection> {
                           ALTER TABLE jobs ADD COLUMN due INTEGER;
                           ALTER TABLE jobs ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;")?;
     }
-    tx.execute_batch("CREATE INDEX IF NOT EXISTS job_schedule ON jobs(state,due);
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS transfer_options(
+            job INTEGER PRIMARY KEY, kib INTEGER NOT NULL DEFAULT 0, bounds TEXT);
+        CREATE TRIGGER IF NOT EXISTS remove_transfer_options AFTER DELETE ON jobs
+            BEGIN DELETE FROM transfer_options WHERE job=OLD.id; END;
+        CREATE INDEX IF NOT EXISTS job_schedule ON jobs(state,due);
         CREATE TABLE IF NOT EXISTS changes_ui(id INTEGER PRIMARY KEY,epoch INTEGER);
         INSERT OR IGNORE INTO changes_ui VALUES(1,0);
         CREATE TRIGGER IF NOT EXISTS job_change AFTER UPDATE ON jobs

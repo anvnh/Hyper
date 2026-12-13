@@ -6,7 +6,16 @@ pub(crate) async fn choose_directory() -> Option<PathBuf> {
 }
 
 #[tauri::command]
-pub(crate) async fn action(s: State<'_, Shared>, op: String, arg: Value) -> Result<Value, String> {
+pub(crate) async fn action(window:tauri::WebviewWindow, s: State<'_, Shared>, op: String, arg: Value) -> Result<Value, String> {
+    if window.label()!="main" {
+        let id=windows::job_id(&window).ok_or("Unknown progress window")?;
+        let allowed=match op.as_str(){
+            "pause"|"resume"|"retry"|"cancel"|"folder"|"open"=>arg.as_i64()==Some(id),
+            "limit"|"segmentPage"=>arg["id"].as_i64()==Some(id),
+            _=>false,
+        };
+        if !allowed{return Err("Unavailable in this window".into())}
+    }
     let state = s.inner().clone();
     tauri::async_runtime::spawn_blocking(move || handle(&state, &op, arg))
         .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))
@@ -19,6 +28,13 @@ fn ids(arg: &Value) -> R<Vec<i64>> {
 
 pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
     match op {
+        "progress" => windows::open(s,arg.as_i64().ok_or_else(||anyhow::anyhow!("Missing download"))?,false)?,
+        "limit" => progress::set_limit(s,arg["id"].as_i64().unwrap_or_default(),
+            arg["kib"].as_u64().ok_or_else(||anyhow::anyhow!("Enter a whole number of KiB/s"))?)?,
+        "segmentPage" => {
+            s.windows.page(arg["id"].as_i64().unwrap_or_default(),arg["page"].as_u64().unwrap_or_default() as usize);
+            s.wake.notify_one();
+        }
         "refresh" => bridge::refresh(s,arg)?,
         "add" => {
             let path = arg["directory"].as_str().unwrap_or("").trim();
@@ -81,6 +97,7 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
                 tx.commit()?;
             }
             *s.config.lock().unwrap() = (cfg, client);
+            s.windows.pin(cfg.progress.always_on_top);
             s.wake.notify_one();
         }
         "rate" => {
@@ -107,7 +124,16 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
 }
 
 #[tauri::command]
-pub(crate) fn subscribe(s: State<'_, Shared>, events: tauri::ipc::Channel<Value>) {
+pub(crate) fn subscribe_progress(window:tauri::WebviewWindow, s: State<'_, Shared>, events:tauri::ipc::Channel<Value>)->Result<(),String>{
+    let id=windows::job_id(&window).ok_or("Unknown progress window")?;
+    s.windows.subscribe(id,events).map_err(|e|e.to_string())?;
+    s.wake.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn subscribe(window:tauri::WebviewWindow,s: State<'_, Shared>, events: tauri::ipc::Channel<Value>) {
+    if window.label()!="main"{return}
     *s.events.lock().unwrap() = Some(events);
     s.wake.notify_one();
 }

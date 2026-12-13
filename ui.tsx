@@ -96,6 +96,10 @@ function App() {
     popup(null);
     if (!list.length) return;
     const one = list[0];
+    if (op === "progress") {
+      try { await action("progress", one.id); } catch (error) { warn(String(error)); }
+      return;
+    }
     if(op==="refresh"){warn("");editLink(one);return}
     if (op === "delete") {
       ask(one);
@@ -136,6 +140,7 @@ function App() {
     }
     return (
       <>
+        {single && option("progress", "Show progress", () => true)}
         {single && option("open", "Open file", (j) => j.status === "Complete")}
         {single && option("folder", "Open containing folder", () => true)}
         {single && option("refresh", "Refresh download link…", j=>canResume(j)||j.status.startsWith("Failed"))}
@@ -186,7 +191,7 @@ function App() {
           onContextMenu={(e) => e.preventDefault()}
           style={{
             left: Math.max(6, Math.min(menu.x, window.innerWidth - 250)),
-            top: Math.max(6, Math.min(menu.y, window.innerHeight - 328)),
+            top: Math.max(6, Math.min(menu.y, window.innerHeight - 370)),
           }}
           className="fixed z-50 w-60 flex flex-col p-2 bg-white border rounded-xl shadow-xl"
         >

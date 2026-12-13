@@ -4,6 +4,8 @@ mod database;
 mod scheduler;
 mod ipc;
 mod history;
+mod progress;
+mod windows;
 mod network;
 mod publish;
 mod management;
@@ -86,6 +88,8 @@ struct Worker {
     url: String,
     metadata: bridge::Metadata,
     meter: Meter,
+    live: progress::Live,
+    limit: network::Limiter,
     bytes: AtomicU64,
     client: reqwest::Client,
     cancel: CancellationToken,
@@ -99,6 +103,7 @@ struct App {
     db: Mutex<Connection>,
     folder: PathBuf,
     rate: AtomicU64,
+    windows: windows::Windows,
     shot: Option<PathBuf>,
     reader: Option<Mutex<Connection>>,
     cache: Mutex<history::Cache>,
@@ -124,7 +129,7 @@ impl App {
             Some(Mutex::new(conn))
         });
         Ok(Arc::new(Self {
-            reader,
+            reader, windows: windows::Windows::default(),
             db:Mutex::new(db),folder,rate:AtomicU64::new(rate),shot,
             events: Mutex::default(), cache: Mutex::default(),
             native_status: Mutex::new("Registration not checked".into()),
@@ -137,6 +142,7 @@ impl App {
         let worker=Arc::new(Worker {
             url:j.url.clone(),metadata:j.meta.clone(),app:self.clone(),meter:Meter::default(),bytes:AtomicU64::new(j.done),client,
             cancel:CancellationToken::new(),
+            live: progress::Live::default(), limit: network::Limiter::default(),
             single:false.into()
         });
         self.active.lock().unwrap().insert(j.id,Arc::downgrade(&worker));
@@ -156,7 +162,11 @@ fn main(){
      return;
  }
  let shot=args.iter().position(|x|x=="--screenshot").and_then(|i|args.get(i+1)).map(PathBuf::from);
- let dir=PathBuf::from(std::env::var_os(if cfg!(windows){"LOCALAPPDATA"}else{"HOME"}).unwrap()).join(".brook");
+ // Exercise real windows without registering a test binary or touching user history.
+ let isolated=cfg!(debug_assertions) && args.get(1).is_some_and(|v|v=="--test-progress-windows");
+ let fixture=isolated.then(|| tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"),"/target")).unwrap());
+ let test_folder=fixture.as_ref().map(|d| d.path().join("downloads"));
+ let dir=fixture.as_ref().map(|d|d.path().to_owned()).unwrap_or_else(||PathBuf::from(std::env::var_os(if cfg!(windows){"LOCALAPPDATA"}else{"HOME"}).unwrap()).join(".brook"));
  std::fs::create_dir_all(&dir).unwrap();
  let db=database(if shot.is_some(){":memory:".into()}else{dir.join("history.sqlite")}).unwrap();
  if registration::caller(&args) {
@@ -171,10 +181,10 @@ fn main(){
  if fs2::FileExt::try_lock_exclusive(&f).is_err(){return}
  Some(f)
  }else{None};
- tauri::Builder::default().invoke_handler(tauri::generate_handler![ipc::subscribe,ipc::action,ipc::choose_directory]).setup(move|app|{
+ tauri::Builder::default().invoke_handler(tauri::generate_handler![ipc::subscribe,ipc::subscribe_progress,ipc::action,ipc::choose_directory]).setup(move|app|{
  let win=app.get_webview_window("main").unwrap();
  win.set_icon(tauri::include_image!("icons/128x128.png"))?;
- let folder=app.path().download_dir()?.join("Hyper");
+ let folder=test_folder.unwrap_or(app.path().download_dir()?.join("Hyper"));
  let capture=shot.is_some();
  if capture{
  #[cfg(debug_assertions)]
@@ -199,12 +209,15 @@ fn main(){
  app.manage(s.clone());
  if !capture{
  s.db.lock().unwrap().execute("INSERT OR REPLACE INTO browser_info VALUES('folder',?)",[s.folder.to_string_lossy().as_ref()])?;
- *s.native_status.lock().unwrap()=registration::install(&dir.join("hosts")).unwrap_or_else(|_|"Registration unavailable".into());
+ if !isolated { *s.native_status.lock().unwrap()=registration::install(&dir.join("hosts")).unwrap_or_else(|_|"Registration unavailable".into()); }
+ s.windows.attach(app.handle().clone());
  tauri::async_runtime::spawn(run(s));
+ if !isolated {
  let menu=tauri::menu::MenuBuilder::new(app).text("show","Open Hyper").text("quit","Quit").build()?;
  let icon=tauri::include_image!("icons/32x32.png");
- let tray=tauri::tray::TrayIconBuilder::new().icon(icon).menu(&menu).on_menu_event(|a,e|{if e.id()=="quit"{a.exit(0)}else if let Some(w)=a.get_webview_window("main"){let _=w.show();let _=w.set_focus();}}).build(app);
+ let tray=tauri::tray::TrayIconBuilder::new().icon(icon).menu(&menu).on_menu_event(|a,e|{if e.id()=="quit"{windows::save_all(a);a.exit(0)}else if let Some(w)=a.get_webview_window("main"){let _=w.show();let _=w.set_focus();}}).build(app);
  if tray.is_ok(){let w=win.clone();win.on_window_event(move|e|if let tauri::WindowEvent::CloseRequested{api,..}=e{api.prevent_close();let _=w.hide();});}
+ }
  }
  win.show()?;if !capture{win.set_focus()?}Ok(())
  }).run(tauri::generate_context!()).expect("Hyper startup");

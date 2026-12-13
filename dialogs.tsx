@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Folder, X } from "lucide-react";
 import { Button } from "./button";
 import { chooseDirectory } from "./api";
-import type { Job, Options } from "./types";
+import type { Job, Options, ProgressSettings } from "./types";
 export function Directory({
   value,
   change,
@@ -47,10 +47,12 @@ export function Directory({
 }
 export function Confirm({
   job,
+  cancelDownload = false,
   accept,
   close,
 }: {
   job: Job;
+  cancelDownload?: boolean;
   accept: () => Promise<void>;
   close: () => void;
 }) {
@@ -65,15 +67,16 @@ export function Confirm({
       onCancel={close}
       className="w-[430px] rounded-xl p-6 shadow-xl backdrop:bg-slate-900/30"
     >
-      <h2 className="font-semibold text-lg">Permanently delete this file?</h2>
+      <h2 className="font-semibold text-lg">{cancelDownload ? "Cancel this download?" : "Permanently delete this file?"}</h2>
       <p className="my-3 font-medium break-all">{job.name}</p>
       <p className="break-all text-slate-600 text-sm">{job.directory}</p>
       <p className="my-3 text-slate-600 text-sm">
-        This cannot be undone. The history entry will stay in Hyper.
+        {cancelDownload ? "Hyper will discard the partial file. To continue later, pause instead." :
+          "This cannot be undone. The history entry will stay in Hyper."}
       </p>
       <div className="flex justify-end gap-2">
         <Button variant="outline" disabled={pending} onClick={close}>
-          Keep file
+          {cancelDownload ? "Go back" : "Keep file"}
         </Button>
         <Button
           disabled={pending}
@@ -83,7 +86,7 @@ export function Confirm({
             await accept();
           }}
         >
-          Delete file
+          {cancelDownload ? "Cancel download" : "Delete file"}
         </Button>
       </div>
     </dialog>
@@ -110,7 +113,7 @@ export function Preferences({
   useEffect(() => {
     dialog.current?.showModal();
   }, []);
-  function field(key: keyof Options, title: string, min: number, max: number) {
+  function field(key: Exclude<keyof Options, "progress">, title: string, min: number, max: number) {
     return (
       <label className="flex items-center justify-between gap-3 text-sm">
         {title}
@@ -162,6 +165,21 @@ export function Preferences({
           <div className="text-sm mb-1">Default download folder</div>
           <Directory value={directory} change={choose} placeholder={folder} />
         </div>
+        <fieldset className="border-t pt-3 space-y-2">
+          <legend className="pr-3 font-semibold">Progress windows</legend>
+          {([
+            ["show", "Show when a download starts or resumes"],
+            ["alwaysOnTop", "Always on top"],
+            ["closeOnComplete", "Close automatically after completion"],
+            ["rememberBounds", "Remember window size and position"],
+          ] as [keyof ProgressSettings, string][]).map(([key, text]) => (
+            <label className="flex items-center gap-2 text-sm" key={key}>
+              <input type="checkbox" className="accent-teal-700" checked={draft.progress[key]}
+                onChange={e => edit({ ...draft, progress: { ...draft.progress, [key]: e.target.checked } })} />
+              {text}
+            </label>
+          ))}
+        </fieldset>
         {field("connections", "Connections per file", 1, draft.maximum || 32)}
         {field("maximum", "Connection ceiling per file (up to 32)", 1, 32)}
         {field("origin", "Connections per origin (up to 32)", 1, 32)}

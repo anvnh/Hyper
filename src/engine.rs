@@ -131,6 +131,7 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
     const BATCH: usize = 256 * 1024;
     let mut buffer = Vec::with_capacity(BATCH);
     let mut pos = start;
+    let received = w.live.stream(start);
     let mut hash = Sha256::new();
     loop {
         let chunk = tokio::select! {
@@ -140,6 +141,7 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
         };
         let Some(chunk) = chunk.map_err(reqwest::Error::without_url)? else { break };
         for data in chunk.chunks(32768) {
+            w.limit.wait(data.len(), cancel).await?;
             let rate = w.rate.load(Relaxed);
             if rate > 0 {
                 let mut clock = tokio::select! {
@@ -167,6 +169,7 @@ async fn stream(w: &Worker, cancel: &CancellationToken, mut r: Response, permit:
             hash.update(data);
             w.meter.written.fetch_add(data.len() as u64, Relaxed);
             w.bytes.fetch_add(data.len() as u64, Relaxed);
+            received.store(pos - start, Relaxed);
         }
     }
     if end.is_some_and(|limit| pos != limit) {
@@ -219,6 +222,7 @@ async fn ranges(w: &Arc<Worker>, j: &mut Job, path: &Path, width: usize, reuse: 
         let Some(result) = pending.join_next().await else { break };
         let saved = result.map_err(anyhow::Error::from).and_then(|x| x).and_then(|part| {
             commit(w, j, &part)?;
+            w.live.committed(part.start);
             let idx = parts.binary_search_by_key(&part.start, |p| p.start).unwrap();
             parts[idx] = part;
             Ok(())
@@ -276,6 +280,7 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
         #[cfg(windows)]
         publish::mark_internet(&path)?;
         loop {
+            w.live.reset();
             let probe = !w.single.load(Relaxed);
             let (mut r, permit) = tokio::select! {
                 _ = w.cancel.cancelled() => bail!("Stopped"),

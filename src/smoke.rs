@@ -743,3 +743,84 @@ async fn browser_check() -> R<&'static str> {
     runner.abort();
     Ok("native manifests, duplicate/invalid requests, encryption, synthetic authorization, redirect isolation and expired link replacement passed")
 }
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progress_windows() -> R<()> {
+    use ipc::handle;
+    let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    std::fs::create_dir(dir.path().join("Hyper"))?;
+    let s = open(dir.path())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let site = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(serve(socket, Arc::new(SIZE.into()), Arc::new(0.into())));
+        }
+    });
+    for name in ["first", "second"] {
+        handle(
+            &s,
+            "add",
+            json!({"url":format!("{site}/{name}?ticket=synthetic")}),
+        )?;
+    }
+    for (id, kib) in [(1, 256), (2, 1024)] {
+        handle(&s, "limit", json!({"id":id,"kib":kib}))?;
+    }
+    ensure!(handle(&s, "limit", json!({"id":1,"kib":-1})).is_err());
+    let scheduler = tokio::spawn(run(s.clone()));
+    let mut feed = progress::Feed::default();
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let frame = feed.sample(&s, 1, 0)?;
+            if let Some(f) = frame.filter(|f| f["speed"].as_f64().unwrap_or(0.) > 0.) {
+                ensure!(f["url"] == site && !f.to_string().contains("synthetic"));
+                ensure!(f["resumable"] == true && f["connections"].as_u64().unwrap() > 0);
+                ensure!(f["count"] == 8 && f["limit"] == 256);
+                let sum: u64 = f["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v[0].as_u64().unwrap())
+                    .sum();
+                ensure!(sum > 0 && sum < BLOCK);
+                break;
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let second = progress::Feed::default().sample(&s, 2, 0)?.unwrap();
+    ensure!(second["limit"] == 1024 && second["status"] == "Downloading");
+    ensure!(s.active.lock().unwrap().len() == 2);
+    handle(&s, "pause", json!(1))?;
+    let paused = feed.sample(&s, 1, 0)?.unwrap();
+    ensure!(paused["status"] == "Paused" && paused["connections"] == 0 && paused["speed"] == 0.0);
+    ensure!(feed.sample(&s, 1, 0)?.is_none());
+    drop(feed);
+    handle(&s, "resume", json!(1))?;
+    handle(&s, "resume", json!(1))?;
+    status(&s, 1, "Downloading").await?;
+    ensure!(progress::Feed::default().sample(&s, 1, 0)?.unwrap()["limit"] == 256);
+    handle(&s, "cancel", json!(2))?;
+    status(&s, 2, "Cancelled").await?;
+    handle(&s, "limit", json!({"id":1,"kib":0}))?;
+    let complete = status(&s, 1, "Complete").await?;
+    ensure!(complete.done == SIZE && complete.size == SIZE);
+    let frame = progress::Feed::default().sample(&s, 1, 0)?.unwrap();
+    ensure!(frame["status"] == "Complete" && frame["connections"] == 0 && frame["limit"] == 0);
+    for op in ["open", "folder"] {
+        ensure!(matches!(
+            management::external(&s, 1, op)?,
+            management::External::Open(_)
+        ));
+    }
+    ensure!(std::fs::read_dir(&s.folder)?.count() == 1);
+    scheduler.abort();
+    server.abort();
+    let _ = scheduler.await;
+    let _ = server.await;
+    Ok(())
+}

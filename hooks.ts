@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { action, capture, subscribe } from "./api";
-import type { Model } from "./types";
+import { action, capture, subscribe, subscribeProgress } from "./api";
+import type { Model, Progress } from "./types";
 
 export function useHistory(tab: number, query: string, warn: (error: string) => void) {
   const [page, navigate] = useState(0);
@@ -57,4 +57,52 @@ export function useHistory(tab: number, query: string, warn: (error: string) => 
     }
   }, [load, warn]);
   return { data, call, navigate };
+}
+
+export type Sample = { time: number; speed: number };
+
+export function useProgress() {
+  const [job, setJob] = useState<Progress>();
+  const [samples, setSamples] = useState<Sample[]>([]);
+  const [error, warn] = useState("");
+  const [pending, setPending] = useState(false);
+  const [expanded, expand] = useState(true);
+  const [confirming, confirm] = useState(false);
+  const [editing, edit] = useState(false);
+  useEffect(() => {
+    let live = true;
+    let running = false;
+    subscribeProgress(next => {
+      if (!live) return;
+      setJob(next);
+      if (next.status === "Downloading") {
+        const point = { time: performance.now(), speed: next.speed };
+        const continuing = running;
+        setSamples(old => continuing
+          ? [...old.filter(s => point.time - s.time <= 30000).slice(-89), point]
+          : [point]);
+      }
+      running = next.status === "Downloading";
+      if (["Complete", "Cancelled", "Deleted"].includes(next.status)) {
+        confirm(false);
+        edit(false);
+      }
+    }).catch(e => { if (live) warn(String(e)); });
+    return () => { live = false; };
+  }, []);
+  const run = async (op: string, arg?: object) => {
+    if (!job || pending) return;
+    setPending(true);
+    warn("");
+    try {
+      await action(op, arg ? { id: job.id, ...arg } : job.id);
+      edit(false);
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      confirm(false);
+      setPending(false);
+    }
+  };
+  return { job, samples, error, pending, expanded, expand, editing, edit, confirming, confirm, run };
 }

@@ -9,7 +9,24 @@ export type Job = {
   queue: string;
   at: number;
 };
+export type ProgressSettings = {
+  show: boolean;
+  alwaysOnTop: boolean;
+  closeOnComplete: boolean;
+  rememberBounds: boolean;
+};
+export type Progress = Job & {
+  speed: number;
+  connections: number;
+  limit: number;
+  resumable: boolean | null;
+  segments: [number, number, boolean][];
+  page: number;
+  pages: number;
+  count: number;
+};
 export type Options = {
+  progress: ProgressSettings;
   origin: number;
   connections: number;
   maximum: number;

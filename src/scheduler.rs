@@ -14,9 +14,12 @@ fn claim(s: &Shared, client: reqwest::Client) -> R<Option<(i64, Arc<Worker>)>> {
         {
             continue;
         }
+        let limit = progress::limit(&db,id)?;
         job.status = "Downloading".into();
         save(&db, &job)?;
-        return Ok(Some((job.id, s.start(&job, client))));
+        let worker = s.start(&job, client);
+        worker.limit.set(limit);
+        return Ok(Some((job.id, worker)));
     }
     Ok(None)
 }
@@ -54,6 +57,7 @@ pub(super) async fn run(s: Shared) {
                 Ok(Some((id, worker))) => {
                     let task = tasks.spawn(download(worker, id, cfg));
                     ids.insert(task.id(), id);
+                    if cfg.progress.show { windows::started(&s, id); }
                 }
                 Ok(None) => break,
                 Err(e) => {

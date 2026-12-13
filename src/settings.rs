@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Clone,Copy,Serialize,Deserialize,Debug,PartialEq)]
 pub struct Settings {
+    #[serde(default)]
+    pub progress: windows::Preferences,
     pub connections: usize,
     #[serde(default="origin_default")]
     pub origin: usize,
@@ -17,7 +19,7 @@ fn origin_default() -> usize { 32 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { connections:8, origin:origin_default(), maximum:32, concurrent:3, retries:5, backoff:1, connect:15, read:30 }
+        Self { progress: Default::default(), connections:8, origin:origin_default(), maximum:32, concurrent:3, retries:5, backoff:1, connect:15, read:30 }
     }
 }
 

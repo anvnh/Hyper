@@ -9,6 +9,7 @@
     "windows": [
       {
         "title": "Hyper",
+        "additionalBrowserArgs": "--process-per-site",
         "width": 1050,
         "height": 680,
         "minWidth": 760,

@@ -45,3 +45,18 @@ Repeat the debug sample by adding `--benchmark` to a debug `--screenshot check.p
 ### Verification limits
 
 The Windows debug rebuild ran the Node simulated browser suite and the embedded loopback suite. Standalone Cargo formatting, check, Clippy, test and release build commands were blocked by unavailable interactive approval. The release matrix, real Chrome, Chromium and Firefox profiles, Linux, physical-device I/O, real low-space and unsupported volumes, and runtime comparison against reference mechanics were not verified. The separate npm command was blocked too, but the build script ran the same npm browser tests.
+
+## Download progress windows
+
+Windows debug build with the embedded React UI and WebView2, two concurrent 32 MiB loopback files, up to eight requests per file. The server sent 32 KiB chunks per request with a 220 ms delay until the completion check. Samples cover Hyper and its WebView2 subprocesses, excluding the test server and controller. Private memory is the sum of private bytes at the start of the sample. CPU is the change in total process CPU time over four seconds divided by elapsed time, expressed as a fraction of one core.
+
+| Run and order | Windows open | Processes | Private memory | CPU, one core |
+|---|---|---:|---:|---:|
+| 1, first sample | Main only | 7 | 201.2 MiB | 21.70% |
+| 1, second sample | Main and two progress windows | 7 | 231.2 MiB | 12.61% |
+| 2, first sample | Main and two progress windows | 7 | 275.7 MiB | 7.69% |
+| 2, second sample | Main only, both transfers still running | 7 | 261.1 MiB | 12.78% |
+
+Opening two windows added 30.0 MiB in the first run. Closing both released 14.6 MiB in the second. These short samples include WebView2 caching and different stages of the downloads. CPU varied with the workload and the results do not establish a speedup. An earlier build using default renderer allocation added two processes and showed a 65.6 MiB difference between open and closed windows in one run. The current Windows configuration requests same-site renderer reuse for the embedded Hyper pages. Results may differ on another runtime or operating system.
+
+For a manual check, use a debug build with `--test-progress-windows` and a fresh WebView2 data folder. Compare the process tree with automatic opening disabled, then double-click both active rows and expand transfer details. Repeat in the reverse order. Verify that the main list continues to advance while the progress windows are closed and that reopening them does not repeat the initial range probe.

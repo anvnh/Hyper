@@ -23,18 +23,22 @@ impl Cache {
     fn get(&mut self, db: &Connection, s: &App, id: i64, rev: i64) -> R<&Value> {
         if self.rows.get(&id).map(|v| v.0) != Some(rev) {
             let j = read(db, id)?;
-            let site = reqwest::Url::parse(&j.url)
-                .map(|u| u.origin().ascii_serialization()).unwrap_or_default();
             if self.rows.len() >= 512 { self.rows.clear(); }
-            let row = json!({
-                "id": id, "url": site, "name": j.name, "queue": j.queue,
-                "status": j.status, "at": j.at, "done": j.done, "size": j.size,
-                "directory": j.directory.as_ref().unwrap_or(&s.folder)
-            });
+            let row = display(s,&j);
             self.rows.insert(id, (rev, row));
         }
         Ok(&self.rows[&id].1)
     }
+}
+
+pub(super) fn display(s:&App, j:&Job) -> Value {
+    let site = reqwest::Url::parse(&j.url)
+        .map(|u| u.origin().ascii_serialization()).unwrap_or_default();
+    json!({
+        "id": j.id, "url": site, "name": j.name, "queue": j.queue,
+        "status": j.status, "at": j.at, "done": j.done, "size": j.size,
+        "directory": j.directory.as_ref().unwrap_or(&s.folder)
+    })
 }
 
 fn category(state: &str, due: u64, time: u64) -> usize {
@@ -139,11 +143,14 @@ pub(super) struct Watch {
 
 impl Watch {
     pub fn notify(&mut self, s: &Shared) -> R<()> {
-        let Some(channel) = s.events.lock().unwrap().clone() else { return Ok(()); };
+        let channel = s.events.lock().unwrap().clone();
+        if channel.is_none() && !s.windows.subscribed() { return Ok(()) }
         let time = now();
         let (epoch,due) = s.db.lock().unwrap().query_row(
             "SELECT epoch,(SELECT min(due) FROM jobs WHERE state='Queued' AND due>?) FROM changes_ui",
             [time], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<u64>>(1)?)))?;
+        s.windows.notify(s,epoch != self.epoch);
+        let Some(channel) = channel else { return Ok(()) };
         if epoch != self.epoch || self.due != due {
             channel.send(json!({"refresh":true}))?;
             self.epoch = epoch;

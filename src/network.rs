@@ -30,10 +30,11 @@ pub struct Origin {
     wake: Notify,
 }
 
-pub struct Permit(Arc<Origin>);
+pub struct Permit(Arc<Origin>, Arc<AtomicU64>);
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        self.1.fetch_sub(1, Relaxed);
         self.0.budget.lock().unwrap().count -= 1;
         self.0.wake.notify_waiters();
     }
@@ -75,7 +76,8 @@ async fn acquire(w: &Worker, url: &Url) -> Permit {
             let cap = w.config.lock().unwrap().0.origin;
             if b.until <= Instant::now() && b.count < b.capacity.min(cap) {
                 b.count += 1;
-                return Permit(origin.clone());
+                w.live.connections.fetch_add(1, Relaxed);
+                return Permit(origin.clone(), w.live.connections.clone());
             }
             b.until
         };
@@ -83,6 +85,51 @@ async fn acquire(w: &Worker, url: &Url) -> Permit {
             tokio::time::sleep_until(until).await;
         } else {
             changed.await;
+        }
+    }
+}
+
+// One clock for all ranges of this transfer. Wait before taking the global
+// bandwidth slot, so a slow file never holds up unrelated downloads.
+pub struct Limiter {
+    kib: AtomicU64,
+    clock: tokio::sync::Mutex<(u64, Instant)>,
+    changed: Notify,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self { kib: 0.into(), clock: tokio::sync::Mutex::new((0, Instant::now())), changed: Notify::new() }
+    }
+}
+
+impl Limiter {
+    pub fn set(&self, kib: u64) {
+        if self.kib.swap(kib, Relaxed) != kib {
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub async fn wait(&self, len: usize, cancel: &CancellationToken) -> R<()> {
+        if self.kib.load(Relaxed) == 0 { return Ok(()); }
+        let mut clock = tokio::select! {
+            _ = cancel.cancelled() => bail!("Stopped"),
+            clock = self.clock.lock() => clock,
+        };
+        loop {
+            let changed = self.changed.notified();
+            let rate = self.kib.load(Relaxed);
+            if rate != clock.0 { *clock = (rate, Instant::now()); }
+            if rate == 0 { return Ok(()); }
+            if clock.1 > Instant::now() {
+                tokio::select! {
+                    _ = cancel.cancelled() => bail!("Stopped"),
+                    _ = changed => continue,
+                    _ = tokio::time::sleep_until(clock.1) => {}
+                }
+            }
+            clock.1 = clock.1.max(Instant::now()) + Duration::from_secs_f64(len as f64 / (rate as f64 * 1024.0));
+            return Ok(());
         }
     }
 }

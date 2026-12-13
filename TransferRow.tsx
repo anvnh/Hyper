@@ -12,6 +12,10 @@ export const TransferRow = React.memo(function TransferRow({
   popup: (menu: Menu) => void;
   toggle: (id: number) => void;
 }) {
+  // Selecting a row inserts the bulk toolbar, which can move it out from
+  // under the pointer before the second click arrives.
+  const selection = React.useRef<ReturnType<typeof setTimeout>>();
+  React.useEffect(() => () => clearTimeout(selection.current), []);
   const finalizing = j.status === "Finalizing",
     active = j.status === "Downloading",
     complete = j.status === "Complete";
@@ -55,13 +59,18 @@ export const TransferRow = React.memo(function TransferRow({
   return (
     <div
       key={j.id}
+      onDoubleClick={e => {
+        clearTimeout(selection.current);
+        if (!(e.target as Element).closest("button,input")) act("progress", [j]);
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         popup({ x: e.clientX, y: e.clientY, id: j.id });
       }}
       onClick={(e) => {
-        if (!(e.target as Element).closest("button,input"))
-          toggle(j.id);
+        if ((e.target as Element).closest("button,input")) return;
+        clearTimeout(selection.current);
+        if (e.detail < 2) selection.current = setTimeout(() => toggle(j.id), 320);
       }}
       className={
         "flex items-center border-b last:border-0 p-5 " +

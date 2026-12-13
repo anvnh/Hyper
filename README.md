@@ -21,6 +21,14 @@ Paste an HTTP(S) link. Choose a queue and optional start time. Expand File name 
 
 A restart rechecks saved segments before reuse. Failed publication can be retried after fixing permissions or freeing space. If neither staged nor final file survives, retry needs a fresh download. A destination must support no-replace publication and, on Windows, the internet safety label. A failed integrity check is never a successful download. Keep the profile and its encryption key together when backing up. Exit through the tray before copying the entire profile, including any SQLite sidecar files. The legacy .brook directory is intentional.
 
+## Progress windows
+
+Hyper opens a native progress window when the scheduler starts or resumes a download. Close the window to keep downloading in the background. Double-click the transfer or choose **Show progress** from its menu to reopen it. Reopening focuses the existing window if it is already open. **Settings → Progress windows** controls automatic opening, always on top, closing after completion, and remembering each window’s size and position. Automatic opening and remembering bounds are enabled by default.
+
+The source shows only the site origin. Expand **Transfer details** for the recent speed graph, active HTTP requests and individual segments. Hover over a segment to see its byte counts. Received bytes include data still being buffered. Once paused, the count reflects only verified checkpoints that can be reused. A server without validated range support requires a restart from the beginning. Hyper rechecks file identity and segment hashes on resume.
+
+The gauge controls the limit for this file in KiB/s across all its connections. Zero clears this limit. The global speed limit still applies. **Cancel** asks for confirmation before discarding the partial file. Completed downloads offer **Open file** and **Open folder**.
+
 ## Browser integration
 
 Load the chrome directory as an unpacked extension in Chrome or Chromium. Firefox developers can load firefox/manifest.json temporarily from about:debugging. Distribution may require signing. Open the extension toolbar to check connectivity, configure exclusions or bypass a transfer. Manual Send link to Hyper works without automatic interception.
@@ -32,5 +40,7 @@ After interruption check the browser and Hyper's Review entries before restartin
 ## Verification
 
 Run `npm run test:browser` for simulated extension APIs, then `cargo fmt --check`, `cargo check`, `cargo clippy`, `cargo test` and `cargo build --release`. Run the debug binary with `--screenshot check.png` for isolated loopback checks, migration tests and a window capture. See BENCHMARK.md for measurement details and limitations.
+
+To exercise the desktop in isolation, run a debug build with `--test-progress-windows`. It uses a temporary history and download directory and skips the tray and browser registration. On Windows, use a separate `WEBVIEW2_USER_DATA_FOLDER` for a parallel test session to avoid a runtime conflict with an existing instance. Add two test downloads, close and reopen their windows, pause one, and confirm the other continues. Check the speed limit, the cancel confirmation, and the completed-file actions. Use disposable test files only.
 
 For live acceptance tests use separate browser profiles and an authorized test site. Check successful GET, POST, redirects, session and one-use downloads, an offline host, duplicate offers and browser restarts before and after approval. Verify exactly one saved file and compare its SHA-256 against the source on each platform. Simulated tests cannot verify real browser event timing or OS registration.
