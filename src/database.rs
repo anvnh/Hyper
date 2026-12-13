@@ -20,6 +20,8 @@ pub(super) fn finish_pause(db: &Connection, job: &mut Job) -> R<()> {
 }
 
 pub(super) fn recover(db: &Connection) -> R<()> {
+    // A previous desktop session cannot answer pending browser requests.
+    confirmation::shutdown(db)?;
     for mut job in selected(db, "WHERE state IN ('Downloading','Pausing','Finalizing')")? {
         if job.status == "Pausing" {
             finish_pause(db, &mut job)?;
@@ -88,7 +90,6 @@ pub(super) fn insert(tx: &Connection, url:&str, at:u64, queue:&str, review:bool,
     tx.execute("INSERT INTO jobs(data) VALUES('')", [])?;
     let id = tx.last_insert_rowid();
     let raw = reqwest::Url::parse(url)?;
-    let directory = directory.or(management::default_folder(&tx)?);
     let custom_name = !rename.trim().is_empty();
     let name = if custom_name {
         management::filename(rename)?
@@ -96,6 +97,11 @@ pub(super) fn insert(tx: &Connection, url:&str, at:u64, queue:&str, review:bool,
         let tail = raw.path_segments().and_then(|mut s| s.next_back()).unwrap_or("");
         management::filename(&percent_encoding::percent_decode_str(tail).decode_utf8_lossy())
             .unwrap_or_else(|_| "download".into())
+    };
+    let category = category::detect(&name);
+    let directory = match directory {
+        Some(path) => Some(path),
+        None => category::folders(tx)?.remove(category).or(management::default_folder(tx)?),
     };
     let partial_key = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
     let job = Job {
@@ -105,6 +111,7 @@ pub(super) fn insert(tx: &Connection, url:&str, at:u64, queue:&str, review:bool,
         status: if review { "Review" } else { "Queued" }.into(),
         at,
         queue: queue.into(),
+        category: category.into(),
         ..Default::default()
     };
     save(tx, &job)?;
@@ -132,6 +139,13 @@ pub(super) fn database(path: PathBuf) -> R<Connection> {
          INSERT INTO prefs SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM prefs);",
     )?;
     let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS confirmations(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL UNIQUE,
+            data TEXT NOT NULL, answer TEXT, expires INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS category_folders(
+            category TEXT PRIMARY KEY, path TEXT NOT NULL);",
+    )?;
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('segments') WHERE name='prefix_len')",
         [],

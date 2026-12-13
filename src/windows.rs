@@ -205,6 +205,19 @@ impl Windows {
     }
 }
 
+#[test]
+fn title_progress() {
+    for (done, size, state, expected) in [
+        (76u64, 10000u64, "Downloading", "0.76%"),
+        (1 << 40, 1 << 41, "Downloading", "50.00%"),
+        (5, 5, "Finalizing", "99.99%"),
+        (2, 0, "Downloading", "Downloading"),
+        (5, 5, "Complete", "100%"),
+    ] {
+        assert!(title(&json!({"done":done,"size":size,"status":state})).starts_with(expected));
+    }
+}
+
 fn title(frame: &Value) -> String {
     let name = frame["name"].as_str().unwrap_or("Download");
     let status = frame["status"].as_str().unwrap_or_default();
@@ -213,7 +226,8 @@ fn title(frame: &Value) -> String {
     let prefix = if status == "Complete" {
         "100%".into()
     } else if size > 0 {
-        format!("{}%", (u128::from(done) * 100 / u128::from(size)).min(100))
+        let units = ((u128::from(done) * 10000 + u128::from(size)/2) / u128::from(size)).min(9999);
+        format!("{}.{:02}%", units / 100, units % 100)
     } else {
         status.split(' ').next().unwrap_or_default().to_owned()
     };
@@ -289,7 +303,7 @@ pub(super) fn open(s: &Shared, id: i64, automatic: bool) -> R<()> {
     };
     let (width, height) = bounds
         .as_ref()
-        .map_or((564., 606.), |b| (b.width, b.height));
+        .map_or((580., 660.), |b| (b.width, b.height));
     let builder =
         WebviewWindowBuilder::new(app, &name, WebviewUrl::App("frontend/progress.html".into()));
     // All local pages use the same WebView2 arguments and data directory.

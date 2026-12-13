@@ -5,6 +5,6 @@ export default defineConfig({
   base: './',
   build: {
     outDir: 'dist',
-    rollupOptions: { input: [resolve('frontend/desktop.html'), resolve('frontend/progress.html')] }
+    rollupOptions: { input: [resolve('frontend/desktop.html'), resolve('frontend/progress.html'), resolve('frontend/confirmation.html')] }
   }
 })

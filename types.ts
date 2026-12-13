@@ -26,6 +26,8 @@ export type Progress = Job & {
   count: number;
 };
 export type Options = {
+  confirmation_timeout: number;
+  categories: Record<string, string>;
   progress: ProgressSettings;
   origin: number;
   connections: number;
@@ -51,3 +53,24 @@ export type Model = {
   shot: boolean;
 };
 export type Menu = { x: number; y: number; id: number };
+
+export type DownloadOffer = {
+  url: string;
+  site: string;
+  name: string;
+  size: number | null;
+  intercepted: boolean;
+  redacted: boolean;
+  expires: number | null;
+  folder: string;
+  categories: Record<string, string>;
+  rules: [string, string][];
+  queues: string[];
+};
+export type FileDetails = {
+  name: string | null;
+  size: number | null;
+  mime: string | null;
+  resumable: boolean | null;
+};
+export type DownloadChoice = "now" | "later" | "browser" | "cancel" | "dismiss";

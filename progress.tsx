@@ -8,7 +8,7 @@ import { Button } from "./button";
 import { Confirm } from "./dialogs";
 import { useProgress, type Sample } from "./hooks";
 import type { Progress } from "./types";
-import { canCancel, canPause, canResume, eta, explain, fmt, percentDone, restartNotice, speedText } from "./utils";
+import { canCancel, canPause, canResume, eta, explain, fmt, percentDone, percentText, restartNotice, speedText } from "./utils";
 import "./style.css";
 
 function SpeedGraph({ samples }: { samples: Sample[] }) {
@@ -97,9 +97,9 @@ function DownloadWindow() {
   const tint = failed ? "bg-red-50" : paused ? "bg-amber-50" : "bg-teal-50";
   const limit = job.limit ? job.limit.toLocaleString() + " KiB/s" : "Unlimited";
   return (
-    <main className="min-h-screen flex flex-col">
+    <main className="transfer-window">
       {confirming && <Confirm job={job} cancelDownload close={() => confirm(false)} accept={() => run("cancel")} />}
-      <div className="flex-1 p-5 space-y-4">
+      <div className="flex-1 p-5 space-y-3">
         <header className="flex items-center gap-3">
           <div className={"rounded-xl p-3 " + tint + " " + ink}><Icon className="w-6 h-6" /></div>
           <div className="min-w-0 flex-1">
@@ -108,7 +108,7 @@ function DownloadWindow() {
               {failed ? "Failed" : complete ? "Completed" : job.status}
             </p>
           </div>
-          <strong className="text-3xl tracking-tight font-semibold tabular-nums">{percent === null ? "—" : percent + "%"}</strong>
+          <strong className="text-3xl tracking-tight font-semibold tabular-nums">{percentText(percent)}</strong>
         </header>
         <section className="bg-white border rounded-xl shadow-sm p-4">
           <div className="flex items-center justify-between gap-2 tabular-nums">
@@ -117,8 +117,8 @@ function DownloadWindow() {
           </div>
           <div role="progressbar" aria-label="Download progress" aria-valuenow={percent ?? undefined}
             className="h-2.5 overflow-hidden rounded-full bg-slate-100 mt-3">
-            <div className={"h-full rounded-full " + (failed ? "bg-red-500" : paused ? "bg-amber-500" : "bg-teal-600")}
-              style={{ width: (percent ?? 0) + "%" }} />
+            <div className={"h-full rounded-full " + (percent === null && active ? "indeterminate " : "") + (failed ? "bg-red-500" : paused ? "bg-amber-500" : "bg-teal-600")}
+              style={{ width: percent === null ? (active ? undefined : "0%") : percent + "%" }} />
           </div>
           <div className="flex items-center justify-between mt-3 tabular-nums">
             <span className="font-semibold text-teal-700">{speedText(job.speed)}</span>
@@ -138,7 +138,7 @@ function DownloadWindow() {
             </>}
           </div>
         </section>
-        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
           <dt className="flex gap-2 items-center text-slate-500"><Globe /> Source</dt>
           <dd className="truncate" title={job.url}>{job.url}</dd>
           <dt className="flex gap-2 items-center text-slate-500"><Folder /> Save in</dt>
@@ -146,7 +146,7 @@ function DownloadWindow() {
         </dl>
         {error && <p role="alert" className="text-red-700 break-words">{error}</p>}
       </div>
-      <footer className="mt-auto sticky bottom-0 border-t bg-white px-5 py-3">
+      <footer className="border-t bg-white px-5 py-3">
         {editing && <form className="mb-3 pb-3 border-b" onSubmit={e => {
           e.preventDefault();
           void run("limit", { kib: Number(new FormData(e.currentTarget).get("kib")) });

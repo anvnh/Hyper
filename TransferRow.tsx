@@ -1,7 +1,7 @@
 import React from "react";
 import { CheckCircle2, Loader2, RotateCw, Pause, Play, MoreHorizontal } from "lucide-react";
 import { Button } from "./button";
-import { canResume, eta, explain, fmt, match, percentDone, restartNotice, speedText } from "./utils";
+import { canResume, eta, explain, fmt, match, percentDone, percentText, restartNotice, speedText } from "./utils";
 import type { Job, Menu } from "./types";
 
 export const TransferRow = React.memo(function TransferRow({
@@ -124,7 +124,7 @@ export const TransferRow = React.memo(function TransferRow({
             {fmt(j.done)} / {j.size || complete ? fmt(j.size) : "—"}
           </span>
           <strong className={color}>
-            {percent === null ? "—" : percent + "%"}
+            {percentText(percent)}
           </strong>
         </div>
         <div
@@ -134,8 +134,8 @@ export const TransferRow = React.memo(function TransferRow({
           className="h-1.5 overflow-hidden rounded bg-slate-100 mt-2"
         >
           <div
-            className={"h-full rounded " + fill}
-            style={{ width: (percent ?? 0) + "%" }}
+            className={"h-full rounded " + fill + (percent === null && active ? " indeterminate" : "")}
+            style={{ width: percent === null ? (active ? undefined : "0%") : percent + "%" }}
           />
         </div>
         {active && (

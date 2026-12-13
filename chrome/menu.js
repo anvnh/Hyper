@@ -37,12 +37,12 @@ function blocked(item,p) {
   return ''
 }
 const allowed=(item,p)=>!blocked(item,p)
-async function native(message) {
+async function native(message, timeout=8000) {
   let timer
   try {
     const response=await Promise.race([
       api.runtime.sendNativeMessage(host,message),
-      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Unavailable')),message.op==='prompt'?60000:8000)})
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Unavailable')),timeout)})
     ])
     return response || {ok:false}
   } catch {return {ok:false}} finally {clearTimeout(timer)}
@@ -164,10 +164,24 @@ function proof(item) {
   if(item.finalUrl && item.finalUrl!==r.url)return {reason:'Final URL differs from observed response.'}
   return r
 }
-async function ask(p){
+async function ask(token,p){
   if(p.automatic)return 'now'
-  const reply=await native({op:'prompt',site:link(p.url).origin,name:p.name||'Download',size:p.size})
-  if(reply.ok!==true || !['now','later','cancel'].includes(reply.choice))return 'unavailable'
+  const site=(link(p.referrer)||link(p.browserUrl)||link(p.url)).origin
+  const offer={url:p.url,site,name:p.name||'',size:p.size,etag:p.verified?.etag,intercepted:!!p.verified}
+  let reply=await native({op:'prompt',token,offer,split:true})
+  if(reply.ok===true && reply.pending===true && reply.token===token){
+    const deadline=reply.expires
+    if(deadline===null ? offer.intercepted : !Number.isSafeInteger(deadline)||deadline>Date.now()+300000)return 'unavailable'
+    if(p.id!=null)await api.alarms.create(key(token),{when:deadline+30000})
+    while(reply.ok===true && reply.pending===true && reply.token===token){
+      const left=deadline===null?8000:deadline-Date.now()
+      if(left<=0)return 'unavailable'
+      reply=await native({op:'wait',token},Math.min(left,8000))
+    }
+    if(deadline!==null && Date.now()>=deadline)return 'unavailable'
+  }
+  if(!offer.intercepted && reply.ok===false && reply.running===false)return 'offline'
+  if(reply.ok!==true || reply.token!==token || !['now','later','cancel','browser'].includes(reply.choice))return 'unavailable'
   return reply.choice
 }
 function sameDownload(d,p){
@@ -267,13 +281,14 @@ async function offer(item,intercept,advanced=false) {
       p.verified={etag:record.etag}
       p.automatic=prefs.automatic===true
     }
+    p.confirmed=!advanced&&!p.automatic
     if(advanced){
       const info=await status()
       Object.assign(p,{folder:info.folder,connected:!!info.ok,running:!!info.running})
     }
     await remember(token,p)
     saved=true
-    await api.alarms.create(key(token),{when:Date.now()+120000})
+    if(intercept||advanced)await api.alarms.create(key(token),{when:Date.now()+120000})
     if(advanced){
       const win=await api.windows.create({url:api.runtime.getURL('confirm.html#'+token),type:'popup',width:510,height:670})
       await savePending(token,{...p,windowId:win.id})
@@ -281,15 +296,20 @@ async function offer(item,intercept,advanced=false) {
     }
     // The dialog and the browser pause begin together, before any network probe.
     const [choice,pauseFailed]=await Promise.all([
-      ask(p),intercept && api.downloads.pause(item.id).then(()=>false,()=>true)
+      ask(token,p),intercept && api.downloads.pause(item.id).then(()=>false,()=>true)
     ])
     if(choice==='cancel'){
       await cancelOffer(token,p)
       return
     }
-    if(choice==='unavailable'||pauseFailed){
+    if(choice==='offline'&&!intercept){
+      // A manual context-menu link has no browser download to resume.
       await release(token)
-      return decision(pauseFailed?'Could not pause the browser download.':'Hyper unavailable.')
+      return offer(item,false,true)
+    }
+    if(choice==='browser'||choice==='unavailable'||pauseFailed){
+      await release(token)
+      return decision(choice==='browser'?'Kept in browser.':pauseFailed?'Could not pause the browser download.':'Hyper unavailable or window closed.')
     }
     if(intercept){
       let fresh=await current(item.id)
@@ -334,7 +354,8 @@ async function choose(t,choice,options={}) {
       if(!paused(d)||!sameDownload(d,p)){await release(t);return {error:'The browser download changed. No handoff made.'}}
     }
     await remember(t,{...p,phase:'preparing'})
-    const request={op:'prepare',url:p.url,token:t,name:options.name||'',size:p.size,meta,etag:p.verified?.etag,automatic:!!p.automatic}
+    const request={op:'prepare',url:p.url,token:t,name:options.name||'',size:p.size,meta,etag:p.verified?.etag,
+      automatic:!!p.automatic,confirmed:!!p.confirmed}
     const result=await native(request)
     if(result.ok===true && result.existing===true && result.accepted===true && result.token===t){
       if(p.id!=null){

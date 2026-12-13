@@ -123,6 +123,7 @@ fn main() {
     for path in [
         "src", "browser-test.cjs", "chrome/menu.js", "firefox/menu.js", "chrome/manifest.json", "firefox/manifest.json",
         "progress.tsx", "frontend/progress.html", "ui.tsx", "hooks.ts", "dialogs.tsx", "TransferRow.tsx", "utils.ts", "types.ts", "api.ts",
+        "fileType.ts", "confirmation.tsx", "frontend/confirmation.html",
         "style.css",
         "button.tsx",
         "frontend/desktop.html",

@@ -71,12 +71,14 @@ pub(super) fn page(s: &Shared, arg: Value) -> R<Value> {
     let mut queues = std::collections::BTreeSet::new();
     let mut list = Vec::new();
     let folder;
+    let categories;
     let total;
     {
         let mut cache = s.cache.lock().unwrap();
         let db = s.reader.as_ref().unwrap_or(&s.db).lock().unwrap();
         let tx = db.unchecked_transaction()?;
         folder = management::default_folder(&tx)?.unwrap_or_else(|| s.folder.clone());
+        categories = category::folders(&tx)?;
         let mut q = tx.prepare_cached("SELECT state,due>?1,count(*) FROM jobs GROUP BY state,due>?1")?;
         let mut rows = q.query([time])?;
         while let Some(row) = rows.next()? {
@@ -122,10 +124,12 @@ pub(super) fn page(s: &Shared, arg: Value) -> R<Value> {
             j["done"] = telemetry["bytes"][&id].clone();
         }
     }
+    let mut settings = json!(s.config.lock().unwrap().0);
+    settings["categories"] = json!(categories);
     Ok(json!({
         "page":page,"pages":total.div_ceil(PAGE),"total":total,"counts":counts,"queues":queues,
         "nativeStatus": s.native_status.lock().unwrap().clone(),
-        "settings": s.config.lock().unwrap().0,
+        "settings": settings,
         "speeds": telemetry["speeds"], "jobs": list, "rate": s.rate.load(Relaxed),
         "shot": s.shot.is_some(), "folder": folder
     }))

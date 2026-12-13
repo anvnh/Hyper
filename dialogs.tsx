@@ -113,7 +113,7 @@ export function Preferences({
   useEffect(() => {
     dialog.current?.showModal();
   }, []);
-  function field(key: Exclude<keyof Options, "progress">, title: string, min: number, max: number) {
+  function field(key: Exclude<keyof Options, "progress" | "categories">, title: string, min: number, max: number) {
     return (
       <label className="flex items-center justify-between gap-3 text-sm">
         {title}
@@ -161,10 +161,28 @@ export function Preferences({
           Browser integration · {nativeStatus || "Checking host registration…"}
           <span className="block text-slate-500">Use the extension toolbar to check the connection and set interception rules.</span>
         </p>
+        <label className="flex justify-between gap-2 items-center text-sm">
+          Confirmation timeout
+          <select value={draft.confirmation_timeout} onChange={e => edit({ ...draft, confirmation_timeout: Number(e.target.value) })}>
+            {[30, 60, 120, 300, 0].map(n => <option key={n} value={n}>{n ? n + " seconds" : "No timeout"}</option>)}
+          </select>
+        </label>
+        <p className="text-xs text-slate-500">No timeout applies to manual links. Intercepted downloads return to the browser after 60 seconds with this option.</p>
         <div>
           <div className="text-sm mb-1">Default download folder</div>
           <Directory value={directory} change={choose} placeholder={folder} />
         </div>
+        <details className="text-sm">
+          <summary className="cursor-pointer font-semibold text-teal-700">Category folders</summary>
+          <p className="mt-2 text-xs text-slate-500">Leave a folder blank to use the default download folder.</p>
+          {["General", "Programs", "Compressed", "Disk Images", "Documents", "Music", "Video", "Images"].map(key => (
+            <div key={key} className="mt-2 grid grid-cols-[94px_1fr] items-center gap-2" role="group" aria-label={key}>
+              <span>{key}</span>
+              <Directory value={draft.categories[key] ?? ""} placeholder={directory || folder}
+                change={path => edit({ ...draft, categories: { ...draft.categories, [key]: path } })} />
+            </div>
+          ))}
+        </details>
         <fieldset className="border-t pt-3 space-y-2">
           <legend className="pr-3 font-semibold">Progress windows</legend>
           {([

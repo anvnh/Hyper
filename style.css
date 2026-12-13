@@ -7,3 +7,10 @@ input:focus,select:focus{outline:2px solid #67daca}
 svg{width:18px;height:18px;flex-shrink:0}
 small{color:#61757d;font-size:12px}
 button{transition:background .15s}
+.transfer-window{height:100vh;display:flex;flex-direction:column;overflow:hidden}
+.transfer-window>div{min-height:0;overflow:auto;overflow-wrap:anywhere}
+.transfer-window>footer{flex:none;max-height:55vh;overflow:auto}
+.transfer-window fieldset{min-width:0}
+.indeterminate{width:35%;animation:transfer-wait 1.5s ease-in-out infinite alternate}
+@keyframes transfer-wait{to{transform:translateX(186%)}}
+@media(prefers-reduced-motion:reduce){.indeterminate{animation:none}}

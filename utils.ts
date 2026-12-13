@@ -43,9 +43,11 @@ export const busy = (j: Job) =>
 export const canPause = (j: Job) => ["Downloading", "Queued"].includes(j.status);
 export const canResume = (j: Job) => ["Paused", "Held", "Review"].includes(j.status);
 export const percentDone = (j: Job) =>
-  ["Complete", "Finalizing", "Deleted"].includes(j.status)
+  j.status === "Complete"
     ? 100
-    : j.size ? Math.min(100, Math.floor(100 * j.done / j.size)) : null;
+    : j.size ? Math.min(9999, Math.round(10000 * j.done / j.size)) / 100 : null;
+export const percentText = (value: number | null) =>
+  value === null ? "—" : value === 100 ? "100%" : value.toFixed(2) + "%";
 export const restartNotice = (j: Job) =>
   j.status === "Downloading"
     ? "This download can’t resume. Pausing will require a restart from the beginning."

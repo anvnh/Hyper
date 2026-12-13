@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Clone,Copy,Serialize,Deserialize,Debug,PartialEq)]
 pub struct Settings {
+    #[serde(default = "default_timeout")]
+    pub confirmation_timeout: u64,
     #[serde(default)]
     pub progress: windows::Preferences,
     pub connections: usize,
@@ -16,15 +18,17 @@ pub struct Settings {
 }
 
 fn origin_default() -> usize { 32 }
+fn default_timeout() -> u64 { 60 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { progress: Default::default(), connections:8, origin:origin_default(), maximum:32, concurrent:3, retries:5, backoff:1, connect:15, read:30 }
+        Self { confirmation_timeout: default_timeout(), progress: Default::default(), connections:8, origin:origin_default(), maximum:32, concurrent:3, retries:5, backoff:1, connect:15, read:30 }
     }
 }
 
 impl Settings {
     pub fn validate(self) -> R<Self> {
+        anyhow::ensure!(matches!(self.confirmation_timeout, 0 | 30 | 60 | 120 | 300), "Invalid confirmation timeout");
         anyhow::ensure!((1..=32).contains(&self.origin) && (1..=32).contains(&self.maximum) && (1..=self.maximum).contains(&self.connections),
             "Connections must be within the selected maximum (1–32)");
         anyhow::ensure!((1..=32).contains(&self.concurrent) && self.retries <= 5 &&

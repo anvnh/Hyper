@@ -744,6 +744,162 @@ async fn browser_check() -> R<&'static str> {
     Ok("native manifests, duplicate/invalid requests, encryption, synthetic authorization, redirect isolation and expired link replacement passed")
 }
 
+// Debug-only desktop test. Use the real embedded pages, two independent host
+// connections and an isolated profile. No browser registration or user history.
+#[cfg(debug_assertions)]
+pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<()> {
+    const LAYOUT: &str = r#"
+      const root = document.querySelector('.transfer-window');
+      const body = root.querySelector(':scope > div'), footer = root.querySelector('footer');
+      const w = root.clientWidth, h = root.clientHeight;
+      for (const [width,height,scale] of [[w,h,1],[500,410,1.25],[440,360,1.5],[760,760,1]]) {
+        root.style.cssText = 'width:'+width+'px;height:'+height+'px;zoom:'+scale;
+        if ([root,body,footer].some(el=>el.scrollWidth>el.clientWidth+1)
+            || footer.scrollHeight>footer.clientHeight+1
+            || footer.getBoundingClientRect().bottom>root.getBoundingClientRect().bottom+1
+            || (height>=600 && width>=580 && body.scrollHeight>body.clientHeight+1))
+          throw Error('Window overflow');
+      }
+      root.removeAttribute('style');
+    "#;
+    timeout(Duration::from_secs(25), async {
+        let path = PathBuf::from(s.db.lock().unwrap().path().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let site = format!("http://{}",listener.local_addr()?);
+        let host = |message: Value| {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                bridge::request(&mut database(path)?, message.to_string().as_bytes(), true)
+            })
+        };
+        let mut replies = Vec::new();
+        let query = format!("?{}", format!("file={}&", "a".repeat(150)).repeat(8).trim_end_matches('&'));
+        let mut cfg = json!(Settings::default());
+        cfg["directory"] = json!(s.folder.join("nested-folder-".repeat(3)));
+        ipc::handle(s,"settings",cfg)?;
+        for n in 1..=2 {
+            let name = format!("window-{n}-{}.txt","long".repeat(18));
+            replies.push(host(json!({"op":"prompt","token":n.to_string().repeat(32),
+                "offer":{"site":site,"url":format!("{site}/window-{n}.txt{query}"),"name":name,"intercepted":false}})));
+        }
+        // A HEAD request is issued by each webview only after preview IPC.
+        for _ in 0..2 {
+            let (mut stream, request) = receive(&listener).await?;
+            ensure!(request.starts_with("head /window-"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n").await?;
+        }
+        let (first, second) = {
+            let db = s.db.lock().unwrap();
+            let id = |n: u32| db.query_row("SELECT id FROM confirmations WHERE token=?",
+                [n.to_string().repeat(32)], |r| r.get::<_,i64>(0));
+            (id(1)?, id(2)?)
+        };
+        let window = |id| desktop.get_webview_window(&format!("confirm-{id}"));
+        window(first).ok_or_else(|| anyhow::anyhow!("First window missing"))?.close()?;
+        ensure!(replies.remove(0).await??["ok"] == false);
+        let win = window(second).ok_or_else(|| anyhow::anyhow!("Second window missing"))?;
+        win.eval(format!("(()=>{{{LAYOUT} document.querySelector('button[type=submit]').click()}})()"))?;
+        let answer = replies.remove(0).await??;
+        ensure!(answer["choice"] == "now");
+        let accepted = host(json!({"op":"prepare","token":answer["token"],"confirmed":true,
+            "url":format!("{site}/window-2.txt{query}"),"name":"window-2.txt","meta":{}})).await??;
+        ensure!(accepted["accepted"] == true);
+        host(json!({"op":"commit","token":answer["token"],"later":false})).await??;
+        let (mut stream, _) = receive(&listener).await?;
+        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n").await?;
+        while desktop.get_webview_window("progress-1").is_none() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let progress = desktop.get_webview_window("progress-1").unwrap();
+        // Signal successful layout checks through the isolated job's own limit.
+        progress.eval(format!(r#"(()=>{{const timer=setInterval(()=>{{
+            if (!document.querySelector('.indeterminate') || !document.querySelector('svg[role=img]')) return;
+            clearInterval(timer);
+            {LAYOUT}
+            window.__TAURI_INTERNALS__.invoke('action',{{op:'limit',arg:{{id:1,kib:512}}}});
+        }},100)}})()"#))?;
+        while progress::limit(&s.db.lock().unwrap(),1)? != 512 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        stream.write_all(b"0\r\n\r\n").await?;
+        let job = status(s, 1, "Complete").await?;
+        ensure!(job.category == "Documents" && std::fs::read(job.destination(&s.folder)?)? == b"hello");
+        while desktop.get_webview_window("progress-1").is_none()
+            || window(first).is_some() || window(second).is_some() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
+    }).await?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn confirmation_handoff() -> R<()> {
+    timeout(Duration::from_secs(12), async {
+        let tmp = tempfile::tempdir()?;
+        let s = open(tmp.path())?;
+        let path = tmp.path().join("test.sqlite");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let site = format!("http://{}",listener.local_addr()?);
+        let url = format!("{site}/example.zip");
+        let token = "d".repeat(32);
+        let request = json!({"op":"prompt","token":token,"offer":{
+            "site":site,"url":url,"size":5,"etag":"\"v\"","name":"example.zip","intercepted":true
+        }});
+        let mut host = database(path.clone())?;
+        let submit = |db: &mut Connection, msg: &Value| bridge::request(db,msg.to_string().as_bytes(),true);
+        ensure!(bridge::request(&mut host, request.to_string().as_bytes(),false)?["ok"] == false);
+        let mut bad = request.clone();
+        bad["offer"]["etag"] = json!("W/\"v\"");
+        ensure!(submit(&mut host,&bad).is_err());
+        let prompt = tokio::task::spawn_blocking(move || submit(&mut host,&request));
+        let id = loop {
+            let row = s.db.lock().unwrap().query_row("SELECT id,data FROM confirmations", [],
+                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)));
+            if let Ok((id,data)) = row {
+                ensure!(data.starts_with("h1:") && !data.contains("example.zip"));
+                break id;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        let preview = confirmation::preview(&s,id)?;
+        ensure!(preview["url"]==url && preview["size"]==5 && !preview.to_string().contains(&token));
+        ensure!(jobs(&s.db.lock().unwrap())?.is_empty());
+        let state = s.clone();
+        let metadata = tokio::spawn(async move {confirmation::metadata(&state,id).await});
+        const RESPONSE: &[u8] = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nContent-Type: application/zip\r\nETag: \"v\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\nh";
+        let (mut socket, headers) = receive(&listener).await?;
+        ensure!(headers.contains("range: bytes=0-0") && headers.contains("if-match: \"v\""));
+        socket.write_all(RESPONSE).await?;
+        let info = metadata.await??;
+        ensure!(info["mime"]=="application/zip" && info["resumable"]==true);
+        let folder = tmp.path().join("selected");
+        confirmation::decide(&s,id,json!({"choice":"later","queue":"Research","category":"General",
+            "name":"renamed.zip","directory":folder}))?;
+        let reply = prompt.await??;
+        ensure!(reply == json!({"ok":true,"choice":"later","token":token}));
+        ensure!(jobs(&s.db.lock().unwrap())?.is_empty());
+        let prepare = json!({"op":"prepare","confirmed":true,"token":token,"url":url,
+            "name":"example.zip","size":5,"etag":"\"v\"","meta":{}});
+        let prepare = tokio::task::spawn_blocking(move || submit(&mut database(path)?,&prepare));
+        // A preview never substitutes for the resource check at acceptance.
+        let (mut socket, headers) = receive(&listener).await?;
+        ensure!(headers.contains("if-match: \"v\""));
+        socket.write_all(RESPONSE).await?;
+        ensure!(prepare.await??["accepted"]==true);
+        let mut db = s.db.lock().unwrap();
+        let job = read(&db,1)?;
+        ensure!(job.status=="Review" && job.category=="General" && job.queue=="Research"
+             && job.name=="renamed.zip" && job.directory==Some(folder));
+        // Even a mismatched retry must respect the decision made in Hyper.
+        let commit = json!({"op":"commit","token":token,"later":false});
+        submit(&mut db,&commit)?;
+        submit(&mut db,&commit)?;
+        ensure!(read(&db,1)?.status=="Paused" && jobs(&db)?.len()==1);
+        Ok(())
+    }).await?
+}
+
 #[cfg(test)]
 #[test]
 fn migrate_segment_checkpoints() -> R<()> {

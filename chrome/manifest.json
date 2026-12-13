@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Hyper Download Manager",
-  "version": "2.2.0",
+  "version": "2.4.0",
   "description": "Review downloads in Hyper or keep them in your browser.",
   "permissions": [
     "nativeMessaging",

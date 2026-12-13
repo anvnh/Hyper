@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { action, capture, subscribe, subscribeProgress } from "./api";
-import type { Model, Progress } from "./types";
+import type { DownloadChoice, DownloadOffer, FileDetails, Model, Progress } from "./types";
 
 export function useHistory(tab: number, query: string, warn: (error: string) => void) {
   const [page, navigate] = useState(0);
@@ -60,6 +60,60 @@ export function useHistory(tab: number, query: string, warn: (error: string) => 
 }
 
 export type Sample = { time: number; speed: number };
+
+export function useConfirmation() {
+  const [offer, setOffer] = useState<DownloadOffer>();
+  const [details, setDetails] = useState<FileDetails | null>();
+  const [rename, setName] = useState<string>();
+  const [override, setCategory] = useState<string>();
+  const [path, setPath] = useState<string>();
+  const [queue, setQueue] = useState("Browser");
+  const [error, warn] = useState("");
+  const [pending, setPending] = useState(false);
+  const [showUrl, reveal] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copyUrl = async () => {
+    try { await action("copyUrl"); setCopied(true); }
+    catch { warn("Could not copy the download URL."); }
+  };
+  const [time, tick] = useState(Date.now);
+  const submitting = useRef(false);
+  useEffect(() => {
+    let live = true;
+    const timer = setInterval(() => tick(Date.now()), 200);
+    action<DownloadOffer>("preview").then(initial => {
+      if (!live) return;
+      setOffer(initial);
+      action<FileDetails | null>("metadata").then(info => {
+        if (live) setDetails(info);
+      }).catch(() => { if (live) setDetails(null); });
+    }).catch(() => { if (live) warn("This download offer is no longer available."); });
+    return () => { live = false; clearInterval(timer); };
+  }, []);
+  const suggested = offer?.intercepted ? offer.name : details?.name || offer?.name;
+  const name = rename ?? suggested ?? "";
+  const extension = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
+  const detected = offer?.rules.find(([, extensions]) => extensions.split(" ").includes(extension))?.[0] ?? "General";
+  const category = override ?? detected;
+  const directory = path ?? offer?.categories[category] ?? offer?.folder ?? "";
+  const seconds = offer?.expires == null ? null : Math.max(0, Math.ceil((offer.expires - time) / 1000));
+  const decide = async (choice: DownloadChoice) => {
+    if (!offer || submitting.current || seconds === 0) return;
+    submitting.current = true;
+    setPending(true);
+    warn("");
+    try {
+      const accept = choice === "now" || choice === "later";
+      await action("decide", accept ? { choice, name, category, directory, queue } : { choice });
+    } catch (e) {
+      warn(String(e));
+      submitting.current = false;
+      setPending(false);
+    }
+  };
+  return { offer, details, name, setName, extension, category, setCategory, directory, setPath,
+    showUrl, reveal, copied, copyUrl, queue, setQueue, error, seconds, pending, decide };
+}
 
 export function useProgress() {
   const [job, setJob] = useState<Progress>();

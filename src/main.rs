@@ -10,6 +10,8 @@ mod network;
 mod publish;
 mod management;
 mod bridge;
+mod category;
+mod confirmation;
 mod registration;
 mod vault;
 use database::*;
@@ -50,6 +52,8 @@ struct Job {
     #[serde(default)] restart_required: bool,
     at: u64,
     queue: String,
+    #[serde(default)] category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] handoff_later: Option<bool>,
     done: u64,
     size: u64,
     tag: String,
@@ -165,7 +169,8 @@ fn main(){
  }
  let shot=args.iter().position(|x|x=="--screenshot").and_then(|i|args.get(i+1)).map(PathBuf::from);
  // Exercise real windows without registering a test binary or touching user history.
- let isolated=cfg!(debug_assertions) && args.get(1).is_some_and(|v|v=="--test-progress-windows");
+ let isolated=cfg!(debug_assertions) && args.get(1).is_some_and(|v|matches!(v.as_str(),
+     "--test-progress-windows" | "--test-confirmation-windows"));
  let fixture=isolated.then(|| tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"),"/target")).unwrap());
  let test_folder=fixture.as_ref().map(|d| d.path().join("downloads"));
  let dir=fixture.as_ref().map(|d|d.path().to_owned()).unwrap_or_else(||PathBuf::from(std::env::var_os(if cfg!(windows){"LOCALAPPDATA"}else{"HOME"}).unwrap()).join(".brook"));
@@ -213,6 +218,16 @@ fn main(){
  s.db.lock().unwrap().execute("INSERT OR REPLACE INTO browser_info VALUES('folder',?)",[s.folder.to_string_lossy().as_ref()])?;
  if !isolated { *s.native_status.lock().unwrap()=registration::install(&dir.join("hosts")).unwrap_or_else(|_|"Registration unavailable".into()); }
  s.windows.attach(app.handle().clone());
+ tauri::async_runtime::spawn(confirmation::watch(app.handle().clone(), s.clone()));
+ #[cfg(debug_assertions)]
+ if args.get(1).is_some_and(|v|v=="--test-confirmation-windows") {
+     let desktop = app.handle().clone();
+     let state = s.clone();
+     tauri::async_runtime::spawn(async move {
+         let result = smoke::confirmation_windows(&desktop, &state).await;
+         desktop.exit(if result.is_ok() { 0 } else { 1 });
+     });
+ }
  tauri::async_runtime::spawn(run(s));
  if !isolated {
  let menu=tauri::menu::MenuBuilder::new(app).text("show","Open Hyper").text("quit","Quit").build()?;
@@ -222,7 +237,13 @@ fn main(){
  }
  }
  win.show()?;if !capture{win.set_focus()?}Ok(())
- }).run(tauri::generate_context!()).expect("Hyper startup");
+ }).build(tauri::generate_context!()).expect("Hyper startup").run(|app, event| {
+     if matches!(event, tauri::RunEvent::Exit) {
+         if let Some(s) = app.try_state::<Shared>() {
+             let _ = confirmation::shutdown(&s.db.lock().unwrap());
+         }
+     }
+ });
 }
 #[cfg(test)]mod tests{
  use super::*;

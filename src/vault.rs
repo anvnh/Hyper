@@ -58,7 +58,7 @@ fn cipher(db: &Connection) -> R<Arc<Cipher>> {
     Ok(value)
 }
 
-pub fn encode(db: &Connection, job: &Job) -> R<String> {
+pub fn encode(db: &Connection, job: &impl Serialize) -> R<String> {
     let nonce = Cipher::generate_nonce(&mut OsRng);
     let payload = serde_json::to_vec(job)?;
     let encrypted = cipher(db)?.encrypt(&nonce, payload.as_slice()).ok()
@@ -68,6 +68,14 @@ pub fn encode(db: &Connection, job: &Job) -> R<String> {
 
 pub fn decode(db: &Connection, data: &str) -> R<Job> {
     let Some(encoded) = data.strip_prefix("h1:") else { return Ok(serde_json::from_str(data)?) };
+    decrypt(db, encoded)
+}
+
+pub fn unseal<T: serde::de::DeserializeOwned>(db: &Connection, data: &str) -> R<T> {
+    decrypt(db, data.strip_prefix("h1:").context("Invalid protected request")?)
+}
+
+fn decrypt<T: serde::de::DeserializeOwned>(db: &Connection, encoded: &str) -> R<T> {
     let bytes = STANDARD.decode(encoded)?;
     ensure!(bytes.len() >= 40, "Invalid protected history");
     let payload = cipher(db)?.decrypt((&bytes[..24]).into(), &bytes[24..]).ok()

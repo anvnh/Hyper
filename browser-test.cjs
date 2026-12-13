@@ -1,4 +1,22 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),crypto=require('node:crypto')
+const ts=require('typescript')
+function loadHelpers(file){
+ const exports={}
+ const code=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
+ vm.runInNewContext(code,{exports})
+ return exports
+}
+const {percentDone,percentText}=loadHelpers('utils.ts')
+for(const [done,size,status,text] of [
+ [76,10000,'Downloading','0.76%'],[1,3,'Paused','33.33%'],[2**40,2**41,'Downloading','50.00%'],
+ [0,0,'Downloading','—'],[999999,1000000,'Downloading','99.99%'],[10,10,'Finalizing','99.99%'],
+ [10,10,'Failed','99.99%'],[0,0,'Complete','100%']
+])assert.equal(percentText(percentDone({done,size,status})),text)
+const {fileType}=loadHelpers('fileType.ts')
+for(const [ext,expected] of Object.entries({iso:'ISO Disk Image',zip:'ZIP Archive','7z':'7-Zip Archive',exe:'Windows Executable',msi:'Windows Installer',pdf:'PDF Document',mp4:'MP4 Video',mp3:'MP3 Audio'}))
+ assert.equal(fileType(ext,'application/octet-stream'),expected)
+assert.equal(fileType('exe','application/pdf'),'PDF Document')
+assert.equal(fileType('unknown','application/x-unknown'),'Unknown')
 async function run(label){
  const dir=label==="chromium"?"chrome":label
  const manifest=JSON.parse(fs.readFileSync(dir+'/manifest.json','utf8'))
@@ -7,7 +25,7 @@ async function run(label){
  const event=()=>({addListener(fn,filter,options){this.fire=fn;this.options=options}})
  const prefs={enabled:true,sites:'ignore.test',include:'zip',exclude:'exe',bypass:false}
  const memory={},log=[]
- let checked=''
+ let checked='',promptToken=''
  let fail='',token='',dl
  const api={
   webRequest:{onCompleted:event(),onErrorOccurred:event(),onBeforeRedirect:event(),onHeadersReceived:event()},
@@ -15,15 +33,31 @@ async function run(label){
     assert.equal(host,'dev.hyper');log.push(m.op)
     if(m.op==='probe'||m.op==='prepare')checked=m.url
     if(fail==='later' && m.op==='commit')assert.equal(m.later,true)
-    if(fail==='later' && m.op==='prompt')assert.equal(m.name,'Linux Image.iso')
+    if(fail==='later' && m.op==='prompt')assert.equal(m.offer.name,'Linux Image.iso')
     if(fail===m.op)throw Error('offline')
     if(m.op==='prompt'){
-      assert.ok(!m.site.includes('?'))
+      assert.equal(m.split,true)
+      if(fail==='deadline')return {ok:true,token:m.token,pending:true,expires:Date.now()-1}
+      if(fail==='split')return {ok:true,token:m.token,pending:true,expires:Date.now()+30000}
+      assert.ok(!m.offer.site.includes('?'))
+      assert.match(m.token,/^[a-f0-9]{32}$/)
+      promptToken=m.token
+      assert.ok(m.offer.url.startsWith('http'))
+      assert.equal(m.offer.intercepted,!!m.offer.etag)
+      if(fail==='stale')return {ok:true,choice:'cancel',token:'wrong'}
+      if(fail==='offline')return {ok:false,running:false}
+      if(fail==='closed')return {ok:false}
       if(fail==='change')dl.totalBytes=49
       if(fail==='replaced')dl={...dl,startTime:'different'}
       if(fail==='badReply')return {ok:false,choice:'cancel'}
-      if(['replaced','noPause','noCancel'].includes(fail))return {ok:true,choice:'cancel'}
-      return {ok:true,choice:['cancel','later'].includes(fail)?fail:'now'}
+      if(['replaced','noPause','noCancel'].includes(fail))return {ok:true,choice:'cancel',token:m.token}
+      return {ok:true,choice:['cancel','later','browser'].includes(fail)?fail:'now',token:m.token}
+    }
+    if(m.op==='wait')return {ok:true,token:m.token,choice:'browser'}
+    if(m.op==='prepare'){
+      assert.equal(m.confirmed,!m.automatic)
+      if(m.confirmed)assert.equal(m.token,promptToken)
+      assert.ok(!('directory' in m))
     }
     if(fail==='mismatch'&&m.op==='prepare')return {ok:true,accepted:true,token:'wrong'}
     if(fail==='duplicate'&&m.op==='prepare')return {ok:true,accepted:true,existing:true,token:m.token}
@@ -54,7 +88,7 @@ async function run(label){
  fresh();observe({method:'POST'});await api.downloads.onCreated.fire(dl);assert.equal(log.length,0)
  fresh();env.reset();await api.downloads.onCreated.fire(dl);assert.equal(log.length,0)
  fresh();prefs.bypass=true;await api.downloads.onCreated.fire(dl);assert.equal(log.length,0);assert.equal(prefs.bypass,false)
- for(fail of ['prompt','badReply','change','cancel','noPause','noCancel','replaced','prepare','commit','duplicate','']){
+ for(fail of ['prompt','badReply','browser','closed','offline','stale','change','cancel','noPause','noCancel','replaced','prepare','commit','duplicate','']){
    fresh();await api.downloads.onCreated.fire(dl)
    assert.deepEqual(log.slice(0,2),['prompt','pause'])
    if(['cancel','noPause','noCancel','replaced'].includes(fail)){
@@ -63,7 +97,8 @@ async function run(label){
      assert.ok(!Object.keys(prefs).some(k=>k.startsWith('handoff-')))
      continue
    }
-   if(['prompt','badReply','change','prepare'].includes(fail)){
+   if(['prompt','badReply','browser','closed','offline','stale','change','prepare'].includes(fail)){
+     if(['browser','closed','offline','stale'].includes(fail))assert.deepEqual(log,['prompt','pause','resume'])
      assert.ok(log.includes('resume')&&!log.includes('cancel'));continue
    }
    assert.ok(log.indexOf('prepare')<log.indexOf('cancel')&&log.includes('cancel'))
@@ -72,6 +107,11 @@ async function run(label){
    assert.ok(!log.includes('resume'))
    if(fail==='commit'){fail='';log.length=0;await api.runtime.onStartup.fire();assert.deepEqual(log,['commit'])}
  }
+ for(fail of ['deadline','split']){
+   fresh()
+   await api.downloads.onCreated.fire(dl)
+   assert.deepEqual(log,fail==='deadline'?['prompt','pause','resume']:['prompt','pause','wait','resume'])
+ }
  fail='cancel'
  fresh();dl.totalBytes=-1
  await api.downloads.onCreated.fire(dl)
@@ -79,6 +119,12 @@ async function run(label){
  fresh()
  await api.contextMenus.onClicked.fire({menuItemId:'hyper',linkUrl:dl.url},{})
  assert.deepEqual(log,['prompt'])
+ fail='offline'
+ fresh()
+ await api.contextMenus.onClicked.fire({menuItemId:'hyper',linkUrl:dl.url},{})
+ assert.deepEqual(log,['prompt','ping'])
+ assert.ok(token)
+ await api.windows.onRemoved.fire(6)
  fail=''
  fresh();prefs.automatic=true;await api.downloads.onCreated.fire(dl)
  assert.deepEqual(log,['pause','prepare','cancel','commit'])
@@ -149,7 +195,7 @@ async function run(label){
      assert.ok(!(await navigation(patch))?.cancel)
      assert.deepEqual(log,[])
    }
-   for(fail of ['cancel','prompt','badReply','prepare','mismatch','duplicate','']){
+   for(fail of ['cancel','prompt','badReply','browser','closed','offline','stale','prepare','mismatch','duplicate','']){
      start()
      const first=navigation()
      const repeated=navigation()
@@ -157,6 +203,7 @@ async function run(label){
      const answer=await first
      assert.equal((await repeated).cancel,answer.cancel)
      assert.equal(!!answer.cancel,!fail||fail==='duplicate'||fail==='cancel')
+     if(['browser','closed','offline','stale'].includes(fail))assert.deepEqual(log,['prompt'])
      if(fail==='cancel')assert.deepEqual(log,['prompt'])
      const before=[...log]
      assert.equal(log.filter(x=>x==='prompt').length,1)
@@ -166,6 +213,13 @@ async function run(label){
      if(!fail)assert.deepEqual(log,['prompt','prepare','commit'])
      else assert.deepEqual(log,before)
    }
+   start()
+   fail=''
+   prefs.automatic=true
+   assert.ok((await navigation()).cancel)
+   await api.webRequest.onErrorOccurred.fire({requestId:'binary',error:'NS_BINDING_ABORTED'})
+   assert.deepEqual(log,['prepare','commit'])
+   prefs.automatic=false
    for(const mode of ['post','excluded','later']){
      start()
      api.webRequest.onBeforeRedirect.fire({requestId:'binary',method:mode==='post'?'POST':'GET',
@@ -218,7 +272,7 @@ async function run(label){
    assert.deepEqual(log,['resume'])
  }else{
    const gate=api.downloads.onDeterminingFilename.fire
-   for(fail of ['cancel','prepare','']){
+   for(fail of ['cancel','browser','closed','stale','prepare','']){
      start()
      navigation()
      const created=api.downloads.onCreated.fire(dl)
