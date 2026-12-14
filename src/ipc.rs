@@ -40,7 +40,7 @@ pub(crate) async fn action(
         let state = s.inner().clone();
         return tauri::async_runtime::spawn_blocking(move || match op.as_str() {
             "preferences" => settings::snapshot(&state, &window),
-            "settings" => settings::apply(&state, arg),
+            "settings" => settings::apply_snapshot(&state, arg),
             "repository" => {
                 open::that_detached("https://github.com/anvnh/Hyper")?;
                 Ok(Value::Null)
@@ -196,6 +196,7 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
             let n = arg.as_u64().unwrap_or(0).min(10_000_000);
             let db = s.db.lock().unwrap();
             db.execute("UPDATE prefs SET rate=?", [n])?;
+            s.config.lock().unwrap().2 += 1;
             s.rate.set(n);
         }
         "clip" => {

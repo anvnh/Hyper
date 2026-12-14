@@ -70,7 +70,7 @@ pub(super) async fn run(s: Shared) {
     let mut tasks = JoinSet::new();
     let mut ids = HashMap::new();
     loop {
-        let (cfg, client) = s.config.lock().unwrap().clone();
+        let (cfg, client, _) = s.config.lock().unwrap().clone();
         while tasks.len() < cfg.concurrent {
             match claim(&s, client.clone()) {
                 Ok(Some(Claim {

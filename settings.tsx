@@ -58,7 +58,7 @@ function SettingsWindow() {
         <span className="flex gap-2 items-center">
           <input aria-label={label} aria-invalid={!!errors[key]} type="number" min={min} max={max} required
             className="w-28 text-right tabular-nums" value={Number.isNaN(draft[key]) ? "" : draft[key]}
-            onChange={e => edit({ ...draft, [key]: e.target.valueAsNumber })} />
+            onChange={e => { const value = e.target.valueAsNumber; edit(d => ({ ...d, [key]: value })); }} />
           {unit && <span className="text-muted">{unit}</span>}
         </span>
       </label>
@@ -69,7 +69,7 @@ function SettingsWindow() {
     const values = draft[group];
     return <label className="flex gap-3 items-start cursor-pointer">
       <input type="checkbox" className="mt-1 w-4 h-4 shrink-0" checked={Boolean(values[key])}
-        onChange={e => edit({ ...draft, [group]: { ...values, [key]: e.target.checked } })} />
+        onChange={e => { const checked = e.target.checked; edit(d => ({ ...d, [group]: { ...d[group], [key]: checked } })); }} />
       <span>{label}<small>{hint}</small></span>
     </label>;
   };
@@ -113,7 +113,7 @@ function SettingsWindow() {
             <section data-setting="directory">
               <h2>Default download folder</h2>
               <Directory label="Default download folder" value={draft.directory} placeholder={data.defaults.directory}
-                change={directory => edit({ ...draft, directory })} />
+                change={directory => edit(d => ({ ...d, directory }))} />
               {issue("directory")}
               <small>Applies to new downloads without a custom or category folder. Existing files and queued destinations stay where they are.</small>
             </section>
@@ -153,7 +153,7 @@ function SettingsWindow() {
             </section>
             <section data-setting="confirmation_timeout">
               <label className="setting-row">Confirmation timeout
-                <select value={draft.confirmation_timeout} onChange={e => edit({ ...draft, confirmation_timeout: Number(e.target.value) })}>
+                <select value={draft.confirmation_timeout} onChange={e => { const value = Number(e.target.value); edit(d => ({ ...d, confirmation_timeout: value })); }}>
                   {timeouts.map(t => <option key={t} value={t}>{t ? t + " seconds" : "No timeout"}</option>)}
                 </select>
               </label>
@@ -169,7 +169,7 @@ function SettingsWindow() {
             {data.rules.map(([name, extensions]) => {
               const Icon = icons[name] ?? Folder;
               const path = draft.categories[name] ?? "";
-              const change = (value: string) => edit({ ...draft, categories: { ...draft.categories, [name]: value } });
+              const change = (value: string) => edit(d => ({ ...d, categories: { ...d.categories, [name]: value } }));
               return <div key={name} data-setting={"categories." + name} className="category-path">
                 <div className="flex items-center gap-2"><Icon className="text-accent" /><b>{name}</b>
                   <span className="ml-auto text-xs text-muted">{path.trim() ? "Custom folder" : "Inherits default"}</span></div>
@@ -214,7 +214,7 @@ function SettingsWindow() {
                   <Icon className="w-7 h-7" />
                   <span className="capitalize flex items-center gap-2">
                     <input type="radio" name="theme" value={theme} checked={draft.theme === theme}
-                      onChange={() => edit({ ...draft, theme })} />{theme}
+                      onChange={() => edit(d => ({ ...d, theme }))} />{theme}
                   </span>
                 </label>)}
             </div>

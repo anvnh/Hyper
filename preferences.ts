@@ -2,6 +2,7 @@ import type { Options } from "./types";
 
 export type Preferences = Options & { rate: number; directory: string };
 export type Snapshot = {
+  revision: number;
   current: Preferences;
   defaults: Preferences;
   rules: [string, string][];
@@ -10,6 +11,7 @@ export type Snapshot = {
   os: string;
   arch: string;
 };
+export type Applied = { current: Preferences; revision: number };
 
 export const limits = {
   rate: [0, 10_000_000],

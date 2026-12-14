@@ -31,8 +31,8 @@ pub fn prepare(win: &WebviewWindow, s: &App) {
 pub struct Subscribers(Mutex<HashMap<String, Channel<Value>>>);
 
 fn snapshot(s: &App) -> Value {
-    let cfg = s.config.lock().unwrap().0;
-    json!({"theme":cfg.theme,"dialog":cfg.notifications.dialog})
+    let (cfg, _, revision) = &*s.config.lock().unwrap();
+    json!({"theme": cfg.theme, "dialog": cfg.notifications.dialog, "revision": revision})
 }
 
 impl Subscribers {
@@ -75,6 +75,7 @@ pub fn set_dialog(s: &Shared, enabled: bool) -> R<()> {
         next.notifications.dialog = enabled;
         next.save(&db)?;
         current.0 = next;
+        current.2 += 1;
     }
     changed(s);
     Ok(())
@@ -123,17 +124,22 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     rx.try_recv().unwrap(),
-                    json!({"theme":"system","dialog":true})
+                    json!({"theme":"system","dialog":true,"revision":1})
                 );
                 rx
             });
         cfg.notifications.completed = true;
         cfg.notifications.failed = false;
+        let mut revision = 1u64;
         for theme in [Theme::Dark, Theme::Light, Theme::System] {
             cfg.theme = theme;
+            revision += 1;
             ipc::handle(&s, "settings", json!(cfg))?;
             for rx in &subscribers {
-                assert_eq!(rx.try_recv()?, json!({"theme":theme,"dialog":true}));
+                assert_eq!(
+                    rx.try_recv()?,
+                    json!({"theme":theme,"dialog":true,"revision":revision})
+                );
                 assert!(rx.try_recv().is_err());
             }
             assert_eq!(Settings::load(&database(file.clone())?)?, cfg);
@@ -143,7 +149,10 @@ mod tests {
         set_dialog(&s, false)?;
         assert!(subscribers[2].try_recv().is_err());
         assert!(subscribers[4].try_recv().is_err());
-        assert_eq!(subscribers[0].try_recv()?["dialog"], false);
+        assert_eq!(
+            subscribers[0].try_recv()?,
+            json!({"theme":"system","dialog":false,"revision":revision + 1})
+        );
         drop(s);
         cfg.notifications.dialog = false;
         assert_eq!(Settings::load(&database(file)?)?, cfg);

@@ -75,9 +75,11 @@ fn defaults(s: &App) -> Value {
 }
 
 pub fn snapshot(s: &App, win: &tauri::WebviewWindow) -> R<Value> {
-    let current = values(s, &s.db.lock().unwrap())?;
+    let db = s.db.lock().unwrap();
+    let current = values(s, &db)?;
+    let revision = s.config.lock().unwrap().2;
     Ok(json!({
-        "current": current, "defaults": defaults(s), "rules": category::RULES,
+        "revision": revision, "current": current, "defaults": defaults(s), "rules": category::RULES,
         "registration": *s.native_status.lock().unwrap(),
         "version": win.app_handle().package_info().version.to_string(),
         "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
@@ -85,6 +87,15 @@ pub fn snapshot(s: &App, win: &tauri::WebviewWindow) -> R<Value> {
 }
 
 pub fn apply(s: &Shared, changes: Value) -> R<Value> {
+    apply_revision(s, changes).map(|(next, _)| next)
+}
+
+pub fn apply_snapshot(s: &Shared, changes: Value) -> R<Value> {
+    let (current, revision) = apply_revision(s, changes)?;
+    Ok(json!({"current": current, "revision": revision}))
+}
+
+fn apply_revision(s: &Shared, changes: Value) -> R<(Value, u64)> {
     let patch = changes.as_object().context("Invalid settings")?;
     let rate = patch
         .get("rate")
@@ -119,7 +130,7 @@ pub fn apply(s: &Shared, changes: Value) -> R<Value> {
         }
     }
     let cfg = serde_json::from_value::<Settings>(next.clone())?.validate()?;
-    let (previous, client) = s.config.lock().unwrap().clone();
+    let (previous, client, _) = s.config.lock().unwrap().clone();
     let client = if (cfg.connect, cfg.read) == (previous.connect, previous.read) {
         client
     } else {
@@ -148,7 +159,12 @@ pub fn apply(s: &Shared, changes: Value) -> R<Value> {
         category::ensure(paths)?;
     }
     tx.commit()?;
-    *s.config.lock().unwrap() = (cfg, client);
+    let revision = {
+        let mut config = s.config.lock().unwrap();
+        let revision = config.2 + 1;
+        *config = (cfg, client, revision);
+        revision
+    };
     if let Some(n) = rate {
         s.rate.set(n);
     }
@@ -165,7 +181,7 @@ pub fn apply(s: &Shared, changes: Value) -> R<Value> {
         }
     }
     s.wake.notify_one();
-    Ok(next)
+    Ok((next, revision))
 }
 
 impl Default for Settings {
@@ -390,15 +406,22 @@ mod tests {
         assert_eq!(s.rate.get(), 0);
         s.db.lock().unwrap().execute_batch("DROP TRIGGER fail_tx")?;
 
-        let applied = apply(
+        let applied = apply_snapshot(
             &s,
             json!({"rate": 99, "directory": missing_dir, "categories": {"Music": missing_cat}}),
         )?;
         assert!(missing_dir.is_dir());
         assert!(missing_cat.is_dir());
-        assert_eq!(applied["rate"], 99);
-        assert_eq!(applied["directory"], json!(missing_dir));
-        assert_eq!(applied["categories"]["Music"], json!(missing_cat));
+        assert_eq!(applied["revision"], 2);
+        assert_eq!(applied["current"]["rate"], 99);
+        assert_eq!(applied["current"]["directory"], json!(missing_dir));
+        assert_eq!(
+            applied["current"]["categories"]["Music"],
+            json!(missing_cat)
+        );
+        assert_eq!(s.config.lock().unwrap().2, 2);
+        assert!(apply_snapshot(&s, json!({"rate": -1})).is_err());
+        assert_eq!(s.config.lock().unwrap().2, 2);
         Ok(())
     }
 }

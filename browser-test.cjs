@@ -1,8 +1,8 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),crypto=require('node:crypto')
 const ts=require('typescript')
-function loadHelpers(file,globals={}){
+function loadHelpers(file,globals={},transform=x=>x){
  const exports={}
- const code=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
+ const code=ts.transpileModule(transform(fs.readFileSync(file,'utf8')),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}}).outputText
  vm.runInNewContext(code,{exports,...globals})
  return exports
 }
@@ -114,12 +114,12 @@ async function settingsSync(){
   connections:8,origin:32,maximum:32,concurrent:3,retries:5,backoff:1,connect:15,read:30,
   confirmation_timeout:60,...override
  })
- const makeSnapshot=(current,defaults=basePrefs())=>({
-  current,defaults,rules:[['Music','mp3']],registration:'OK',version:'0.1.0',os:'windows',arch:'x86_64'
+ const makeSnapshot=(current,revision=1,defaults=basePrefs())=>({
+  revision,current,defaults,rules:[['Music','mp3'],['Video','mp4']],registration:'OK',version:'0.1.0',os:'windows',arch:'x86_64'
  })
- function setup({useMockAppearance=false}={}){
+ function setup(){
   const listeners=new Map(),calls=[]
-  let channel=null,mockDialog=true,mockEmit=null
+  let channel=null
   const doc={documentElement:{dataset:{}}}
   const win={
    addEventListener(t,fn){if(!listeners.has(t))listeners.set(t,new Set());listeners.get(t).add(fn)},
@@ -127,7 +127,7 @@ async function settingsSync(){
    dispatchEvent(e){for(const fn of [...(listeners.get(e.type)??[])])fn(e)}
   }
   const pending=new Map()
-  let nextSeq=1
+  let nextSeq=1,rev=0
   const defer=(op,arg)=>new Promise((resolve,reject)=>{pending.set(nextSeq++,{op,arg,resolve,reject})})
   const handlers={preferences:null,settings:null}
   let harness,useSettings
@@ -139,7 +139,6 @@ async function settingsSync(){
    }
   }
   const prefsMod=loadHelpers('preferences.ts')
-  let appearanceMod
   harness=mountHook(()=>useSettings())
   const modules={
    react:harness.react,
@@ -154,18 +153,11 @@ async function settingsSync(){
     capture:async()=>{},subscribe:async()=>{},subscribeProgress:async()=>{}
    }
   }
-  if(useMockAppearance){
-   const subs=new Set()
-   mockEmit=v=>{mockDialog=v;for(const fn of [...subs])fn()}
-   modules['./appearance']={useShowDialog:()=>harness.react.useSyncExternalStore(fn=>{subs.add(fn);return ()=>subs.delete(fn)},()=>mockDialog)}
-  }else{
-   appearanceMod=loadHelpers('appearance.ts',{
-    require:name=>name==='react'?harness.react:name==='@tauri-apps/api/core'?tauriCore:modules[name],
-    matchMedia:()=>({matches:false,addEventListener:()=>{}}),
-    document:doc
-   })
-   modules['./appearance']=appearanceMod
-  }
+  modules['./appearance']=loadHelpers('appearance.ts',{
+   require:name=>name==='react'?harness.react:name==='@tauri-apps/api/core'?tauriCore:modules[name],
+   matchMedia:()=>({matches:false,addEventListener:()=>{}}),
+   document:doc
+  })
   useSettings=loadHelpers('hooks.ts',{
    require:name=>modules[name],
    window:win,Event:FakeEvent,KeyboardEvent:FakeKeyboardEvent
@@ -173,9 +165,9 @@ async function settingsSync(){
   const get=harness.mount()
   return {
    get,calls,pending,handlers,win,FakeEvent,FakeKeyboardEvent,
-   emitDialog:v=>{
-    if(useMockAppearance)mockEmit(v)
-    else channel.onmessage({theme:'system',dialog:v})
+   emitDialog:(dialog,revision)=>{
+    rev=revision??(rev+1)
+    channel.onmessage({theme:'system',dialog,revision:rev})
    },
    resolveNext:(op,val)=>{
     const entry=[...pending.entries()].find(([,v])=>v.op===op)
@@ -193,17 +185,17 @@ async function settingsSync(){
   }
  }
 
- // 1. External notification event arriving before an older Apply response (with real appearance.ts and mock).
- for(const useMockAppearance of [false,true]){
-  const ctx=setup({useMockAppearance})
-  ctx.emitDialog(true)
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:true,completed:false,failed:true}})))
+ // 1. Older IPC response arriving after a newer appearance event.
+ {
+  const ctx=setup()
+  ctx.emitDialog(true,1)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:true,completed:false,failed:true}}),1))
   await flush()
-  ctx.get().edit({...ctx.get().draft,rate:500})
+  ctx.get().edit(d=>({...d,rate:500}))
   const saving=ctx.get().save(false,()=>{})
   await flush()
-  ctx.emitDialog(false)
-  ctx.resolveNext('settings',basePrefs({rate:500,notifications:{dialog:true,completed:false,failed:true}}))
+  ctx.emitDialog(false,3)
+  ctx.resolveNext('settings',{current:basePrefs({rate:500,notifications:{dialog:true,completed:false,failed:true}}),revision:2})
   await saving
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
@@ -217,17 +209,17 @@ async function settingsSync(){
  // 2. External notification event arriving after an Apply response.
  {
   const ctx=setup()
-  ctx.emitDialog(true)
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs()))
+  ctx.emitDialog(true,1)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs(),1))
   await flush()
-  ctx.get().edit({...ctx.get().draft,rate:250})
+  ctx.get().edit(d=>({...d,rate:250}))
   const saving=ctx.get().save(false,()=>{})
   await flush()
-  ctx.resolveNext('settings',basePrefs({rate:250}))
+  ctx.resolveNext('settings',{current:basePrefs({rate:250}),revision:2})
   await saving
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,true)
-  ctx.emitDialog(false)
+  ctx.emitDialog(false,3)
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,false)
@@ -235,48 +227,59 @@ async function settingsSync(){
   ctx.unmount()
  }
 
- // 3. External preference changes while loading the initial settings snapshot (both orders & placeholder race).
+ // 3. Initialization with reordered events and snapshots (all arrival orders).
  {
+  // Newer event (rev 2) arrives before older snapshot (rev 1).
   const ctx=setup()
-  ctx.emitDialog(false)
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:true,completed:false,failed:true}})))
+  ctx.emitDialog(false,2)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:true,completed:false,failed:true}}),1))
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,false)
   ctx.unmount()
  }
  {
-  // Snapshot loads false before subscribe_appearance delivers, then initial subscription arrives.
+  // Snapshot (rev 1, dialog: false) resolves before initial subscription event (rev 1) arrives.
   const ctx=setup()
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:false,completed:false,failed:true}})))
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:false,completed:false,failed:true}}),1))
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,false)
-  ctx.emitDialog(false)
+  ctx.emitDialog(false,1)
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,false)
   ctx.unmount()
  }
  {
-  // Snapshot is in flight with false while subscribe_appearance delivers true (same as initial placeholder).
+  // Older event (rev 1, dialog: false) arrives before newer snapshot (rev 2, dialog: true).
   const ctx=setup()
-  ctx.emitDialog(true)
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:false,completed:false,failed:true}})))
+  ctx.emitDialog(false,1)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:true,completed:false,failed:true}}),2))
+  await flush()
+  assert.equal(ctx.get().data.current.notifications.dialog,true)
+  assert.equal(ctx.get().draft.notifications.dialog,true)
+  ctx.unmount()
+ }
+ {
+  // Snapshot is in flight (rev 1, dialog: false) while subscription delivers rev 2 (dialog: true, same as initial placeholder).
+  const ctx=setup()
+  ctx.emitDialog(true,2)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:false,completed:false,failed:true}}),1))
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,true)
   assert.equal(ctx.get().draft.notifications.dialog,true)
   ctx.unmount()
  }
 
- // 4. External changes to untouched fields, 5. preserving dirty fields, 6. multiple external changes.
+ // 4. External changes to untouched fields, 5. preserving dirty fields, 6. multiple rapid external changes.
  {
   const ctx=setup()
-  ctx.emitDialog(true)
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs()))
+  ctx.emitDialog(true,1)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs(),1))
   await flush()
-  ctx.get().edit({...ctx.get().draft,rate:300})
-  ctx.emitDialog(false)
+  ctx.get().edit(d=>({...d,rate:300}))
+  ctx.emitDialog(false,2)
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,false)
@@ -284,40 +287,38 @@ async function settingsSync(){
   assert.equal(ctx.get().dirty,true)
   ctx.handlers.settings=async patch=>{
    assert.equal(JSON.stringify(patch),JSON.stringify({rate:300}))
-   return basePrefs({rate:300,notifications:{dialog:false,completed:false,failed:true}})
+   return {current:basePrefs({rate:300,notifications:{dialog:false,completed:false,failed:true}}),revision:3}
   }
   await ctx.get().save(false,()=>{})
   await flush()
   assert.equal(ctx.get().data.current.rate,300)
   assert.equal(ctx.get().dirty,false)
 
-  // Multiple external notification changes on untouched field.
-  for(const next of [true,false,true]){
-   ctx.emitDialog(next)
-   await flush()
-   assert.equal(ctx.get().data.current.notifications.dialog,next)
-   assert.equal(ctx.get().draft.notifications.dialog,next)
+  // Multiple rapid external notification changes on untouched field (including an ignored stale rev).
+  for(const [next,r] of [[true,4],[false,5],[true,6],[false,5],[true,7]]){
+   ctx.emitDialog(next,r)
   }
+  await flush()
+  assert.equal(ctx.get().data.current.notifications.dialog,true)
+  assert.equal(ctx.get().draft.notifications.dialog,true)
 
   // Dirty dialog edit becomes clean when external change matches local draft.
-  ctx.get().edit({...ctx.get().draft,notifications:{...ctx.get().draft.notifications,dialog:false}})
+  ctx.get().edit(d=>({...d,notifications:{...d.notifications,dialog:false}}))
   await flush()
   assert.equal(ctx.get().dirty,true)
-  ctx.emitDialog(false)
+  ctx.emitDialog(false,8)
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,false)
   assert.equal(ctx.get().dirty,false)
-
-  // Dirty dialog edit is retained when external change differs (e.g. initialization/snapshot race or delayed sync).
   ctx.unmount()
  }
  {
   const ctx=setup()
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:false,completed:false,failed:true}})))
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:false,completed:false,failed:true}}),1))
   await flush()
-  ctx.get().edit({...ctx.get().draft,notifications:{...ctx.get().draft.notifications,dialog:true},rate:450})
-  ctx.emitDialog(false)
+  ctx.get().edit(d=>({...d,notifications:{...d.notifications,dialog:true},rate:450}))
+  ctx.emitDialog(false,1)
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,true)
@@ -328,15 +329,15 @@ async function settingsSync(){
  {
   // Unrelated draft edit made while Apply is in flight is preserved alongside external dialog change.
   const ctx=setup()
-  ctx.emitDialog(true)
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs()))
+  ctx.emitDialog(true,1)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs(),1))
   await flush()
-  ctx.get().edit({...ctx.get().draft,rate:600})
+  ctx.get().edit(d=>({...d,rate:600}))
   const saving=ctx.get().save(false,()=>{})
   await flush()
-  ctx.get().edit({...ctx.get().draft,concurrent:6})
-  ctx.emitDialog(false)
-  ctx.resolveNext('settings',basePrefs({rate:600,notifications:{dialog:true,completed:false,failed:true}}))
+  ctx.get().edit(d=>({...d,concurrent:6}))
+  ctx.emitDialog(false,3)
+  ctx.resolveNext('settings',{current:basePrefs({rate:600,notifications:{dialog:true,completed:false,failed:true}}),revision:2})
   await saving
   await flush()
   assert.equal(ctx.get().data.current.rate,600)
@@ -349,13 +350,13 @@ async function settingsSync(){
   ctx.unmount()
  }
 
- // 7. Successful Apply, 8. Failed Apply preserves draft, 9. Cancel after successful Apply.
+ // 7. Save failure and retry, Apply and Cancel semantics.
  {
   const ctx=setup()
-  ctx.emitDialog(true)
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs()))
+  ctx.emitDialog(true,1)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs(),1))
   await flush()
-  ctx.get().edit({...ctx.get().draft,rate:700,directory:'C:\\Bad'})
+  ctx.get().edit(d=>({...d,rate:700,directory:'C:\\Bad'}))
   const failing=ctx.get().save(false,()=>{})
   await flush()
   ctx.rejectNext('settings','directory: Cannot create the download folder')
@@ -367,10 +368,10 @@ async function settingsSync(){
   assert.equal(ctx.get().errors.directory,'Cannot create the download folder')
   assert.equal(ctx.get().dirty,true)
 
-  ctx.get().edit({...ctx.get().draft,directory:'C:\\Downloads'})
+  ctx.get().edit(d=>({...d,directory:'C:\\Downloads'}))
   const succeeding=ctx.get().save(false,()=>{})
   await flush()
-  ctx.resolveNext('settings',basePrefs({rate:700}))
+  ctx.resolveNext('settings',{current:basePrefs({rate:700}),revision:2})
   await succeeding
   await flush()
   assert.equal(ctx.get().data.current.rate,700)
@@ -383,7 +384,7 @@ async function settingsSync(){
   assert.deepEqual(ctx.calls.at(-1),['close',undefined])
 
   // Edit after successful Apply, then Cancel discards only unapplied edit.
-  ctx.get().edit({...ctx.get().draft,concurrent:9})
+  ctx.get().edit(d=>({...d,concurrent:9}))
   assert.equal(ctx.get().dirty,true)
   ctx.win.dispatchEvent(new ctx.FakeEvent('settings-close'))
   await flush()
@@ -395,10 +396,10 @@ async function settingsSync(){
   ctx.unmount()
  }
 
- // 10. Restore defaults remains a draft operation and interacts cleanly with external preference changes.
+ // 8. Restore defaults remains a draft operation and interacts cleanly with external preference changes.
  {
   const ctx=setup()
-  ctx.resolveNext('preferences',makeSnapshot(basePrefs({rate:500,notifications:{dialog:false,completed:false,failed:true}})))
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({rate:500,notifications:{dialog:false,completed:false,failed:true}}),1))
   await flush()
   const settingsCallsBefore=ctx.calls.filter(([op])=>op==='settings').length
   ctx.get().edit(ctx.get().data.defaults)
@@ -409,12 +410,166 @@ async function settingsSync(){
   assert.equal(ctx.get().draft.rate,0)
   assert.equal(ctx.get().draft.notifications.dialog,true)
   assert.equal(ctx.get().dirty,true)
-  // Delayed initial subscription event (false) does not wipe out Restore defaults' draft (true).
-  ctx.emitDialog(false)
+  // Delayed initial subscription event (rev 1, false) does not wipe out Restore defaults' draft (true).
+  ctx.emitDialog(false,1)
   await flush()
   assert.equal(ctx.get().data.current.notifications.dialog,false)
   assert.equal(ctx.get().draft.notifications.dialog,true)
   assert.equal(ctx.get().dirty,true)
+  ctx.unmount()
+ }
+
+ // 9. Delayed folder picker & category picker via real settings.tsx + dialogs.tsx.
+ {
+  const realReact=require('react')
+  const listeners=new Map(),calls=[]
+  let channel=null,rendered=null,pickResolve=null
+  const doc={documentElement:{dataset:{}},querySelector:()=>null,getElementById:()=>({})}
+  const win={
+   addEventListener(t,fn){if(!listeners.has(t))listeners.set(t,new Set());listeners.get(t).add(fn)},
+   removeEventListener(t,fn){listeners.get(t)?.delete(fn)},
+   dispatchEvent(e){for(const fn of [...(listeners.get(e.type)??[])])fn(e)}
+  }
+  const pending=new Map()
+  let nextSeq=1
+  const defer=(op,arg)=>new Promise((resolve,reject)=>{pending.set(nextSeq++,{op,arg,resolve,reject})})
+  let SettingsWindow
+  const harness=mountHook(()=>{rendered=SettingsWindow();return rendered})
+  const reactMod={...realReact,...harness.react}
+  const apiMod={
+   action:async(op,arg)=>{calls.push([op,arg]);if(op==='close')return null;return defer(op,arg)},
+   chooseDirectory:()=>new Promise(r=>{pickResolve=r}),
+   capture:async()=>{},subscribe:async()=>{},subscribeProgress:async()=>{}
+  }
+  const prefsMod=loadHelpers('preferences.ts')
+  const appearanceMod=loadHelpers('appearance.ts',{
+   require:name=>name==='react'?reactMod:name==='@tauri-apps/api/core'?{
+    Channel:class{constructor(){channel=this}},
+    invoke:async()=>undefined
+   }:null,
+   matchMedia:()=>({matches:false,addEventListener:()=>{}}),
+   document:doc
+  })
+  const hooksMod=loadHelpers('hooks.ts',{
+   require:name=>name==='react'?reactMod:name==='./api'?apiMod:name==='./appearance'?appearanceMod:prefsMod,
+   window:win,Event:FakeEvent,KeyboardEvent:FakeKeyboardEvent
+  })
+  const Icon=()=>null
+  const iconsProxy=new Proxy({},{get:()=>Icon})
+  const dialogsMod=loadHelpers('dialogs.tsx',{
+   require:name=>name==='react'?{...realReact,default:realReact,useState:v=>[v,()=>{}],useEffect:()=>{}}:name==='lucide-react'?iconsProxy:name==='./api'?apiMod:name==='./button'?{Button:p=>realReact.createElement('button',p)}:null
+  })
+  loadHelpers('settings.tsx',{
+   require:name=>({
+    react:{...reactMod,default:reactMod},
+    'react-dom/client':{createRoot:()=>({render:fn=>{SettingsWindow=fn.type}})},
+    'lucide-react':iconsProxy,
+    './api':apiMod,
+    './button':{Button:p=>realReact.createElement('button',p)},
+    './dialogs':dialogsMod,
+    './hooks':hooksMod,
+    './preferences':prefsMod,
+    './icons/ATTRIBUTION.txt?raw':'Attribution',
+    './style.css':{}
+   })[name],
+   URL:class{constructor(){this.href='hyper.svg'}},
+   requestAnimationFrame:fn=>fn(),
+   document:doc,window:win,Event:FakeEvent,KeyboardEvent:FakeKeyboardEvent
+  },src=>src.replace('import.meta.url','"file:///settings.tsx"'))
+
+  const find=(node,pred)=>{
+   if(!node||typeof node!=='object')return null
+   if(Array.isArray(node)){for(const item of node){const m=find(item,pred);if(m)return m}return null}
+   if(pred(node))return node
+   return node.props?find(node.props.children,pred):null
+  }
+  const textOf=node=>typeof node==='string'||typeof node==='number'?String(node):Array.isArray(node)?node.map(textOf).join(''):node?.props?.children?textOf(node.props.children):''
+  const clickButton=name=>find(rendered,el=>typeof el.type==='function'||el.type==='button'?textOf(el)===name&&el.props?.onClick:false).props.onClick()
+
+  harness.mount()
+  channel.onmessage({theme:'system',dialog:true,revision:1})
+  const initEntry=[...pending.entries()].find(([,v])=>v.op==='preferences')
+  pending.delete(initEntry[0])
+  initEntry[1].resolve({...makeSnapshot(basePrefs(),1)})
+  await flush()
+
+  // 9a. Delayed folder picker returning after an external notification change (only directory in patch).
+  clickButton('Downloads')
+  const dirEl=find(rendered,el=>el.type===dialogsMod.Directory&&el.props?.label==='Default download folder')
+  const pick1=find(dialogsMod.Directory(dirEl.props),el=>el.props?.title==='Choose folder').props.onClick()
+  channel.onmessage({theme:'system',dialog:false,revision:2})
+  await flush()
+  pickResolve('C:\\New')
+  await pick1
+  await flush()
+  calls.length=0
+  clickButton('Apply')
+  await flush()
+  const onlyDir=calls.find(([op])=>op==='settings')
+  assert.equal(JSON.stringify(onlyDir[1]),JSON.stringify({directory:'C:\\New'}))
+  const save1=[...pending.entries()].find(([,v])=>v.op==='settings')
+  pending.delete(save1[0])
+  save1[1].resolve({current:basePrefs({directory:'C:\\New',notifications:{dialog:false,completed:false,failed:true}}),revision:3})
+  await flush()
+
+  // 9b. Delayed folder picker returning after unrelated local speed-limit edit (both preserved).
+  const dirEl2=find(rendered,el=>el.type===dialogsMod.Directory&&el.props?.label==='Default download folder')
+  const pick2=find(dialogsMod.Directory(dirEl2.props),el=>el.props?.title==='Choose folder').props.onClick()
+  find(rendered,el=>el.type==='input'&&el.props?.['aria-label']==='Global speed limit').props.onChange({target:{valueAsNumber:500}})
+  await flush()
+  pickResolve('C:\\Newer')
+  await pick2
+  await flush()
+  calls.length=0
+  clickButton('Apply')
+  await flush()
+  const dirAndRate=calls.find(([op])=>op==='settings')
+  assert.equal(JSON.stringify(dirAndRate[1]),JSON.stringify({directory:'C:\\Newer',rate:500}))
+  const save2=[...pending.entries()].find(([,v])=>v.op==='settings')
+  pending.delete(save2[0])
+  save2[1].resolve({current:basePrefs({directory:'C:\\Newer',rate:500,notifications:{dialog:false,completed:false,failed:true}}),revision:4})
+  await flush()
+
+  // 9c. Delayed category folder picker returning after an external change & sibling category edit.
+  clickButton('Categories')
+  const musicDir=find(rendered,el=>el.type===dialogsMod.Directory&&el.props?.label==='Music folder')
+  const musicPick=find(dialogsMod.Directory(musicDir.props),el=>el.props?.title==='Choose folder').props.onClick()
+  channel.onmessage({theme:'system',dialog:true,revision:5})
+  await flush()
+  find(rendered,el=>el.type===dialogsMod.Directory&&el.props?.label==='Video folder').props.change('D:\\Video')
+  await flush()
+  pickResolve('D:\\Music')
+  await musicPick
+  await flush()
+  calls.length=0
+  clickButton('Apply')
+  await flush()
+  const catCall=calls.find(([op])=>op==='settings')
+  assert.equal(JSON.stringify(catCall[1]),JSON.stringify({categories:{Music:'D:\\Music',Video:'D:\\Video'}}))
+  const catSave=[...pending.entries()].find(([,v])=>v.op==='settings')
+  pending.delete(catSave[0])
+  catSave[1].resolve({current:basePrefs({directory:'C:\\Newer',rate:500,categories:{Music:'D:\\Music',Video:'D:\\Video'}}),revision:6})
+  await flush()
+  harness.unmount()
+ }
+
+ // 10. Older appearance event arriving during Apply before newer authoritative settings response.
+ {
+  const ctx=setup()
+  ctx.emitDialog(false,2)
+  ctx.resolveNext('preferences',makeSnapshot(basePrefs({notifications:{dialog:false,completed:false,failed:true}}),2))
+  await flush()
+  ctx.get().edit(d=>({...d,notifications:{...d.notifications,dialog:true},rate:900}))
+  const saving=ctx.get().save(false,()=>{})
+  await flush()
+  // Older appearance event (rev 2, dialog: false) arrives before newer Apply response (rev 3, dialog: true).
+  ctx.emitDialog(false,2)
+  ctx.resolveNext('settings',{current:basePrefs({rate:900,notifications:{dialog:true,completed:false,failed:true}}),revision:3})
+  await saving
+  await flush()
+  assert.equal(ctx.get().data.current.notifications.dialog,true)
+  assert.equal(ctx.get().draft.notifications.dialog,true)
+  assert.equal(ctx.get().data.current.rate,900)
   ctx.unmount()
  }
 
