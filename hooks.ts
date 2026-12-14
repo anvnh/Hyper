@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { action, capture, subscribe, subscribeProgress } from "./api";
 import { useShowDialog } from "./appearance";
+import { changes, validate, type Preferences, type Snapshot } from "./preferences";
 import type { Completion } from "./types";
 import type { DownloadChoice, DownloadOffer, FileDetails, Model, Progress } from "./types";
 
@@ -59,6 +60,91 @@ export function useHistory(tab: number, query: string, warn: (error: string) => 
     }
   }, [load, warn]);
   return { data, call, navigate };
+}
+
+export function useSettings() {
+  const [data, setData] = useState<Snapshot>();
+  const [draft, setDraft] = useState<Preferences>();
+  const [error, warn] = useState("");
+  const [problem, setProblem] = useState("");
+  const [prompt, ask] = useState<"discard" | "restore">();
+  const [pending, setPending] = useState(false);
+  const busy = useRef(false);
+  const dialog = useShowDialog();
+  const load = useCallback(async () => {
+    warn("");
+    try {
+      const snapshot = await action<Snapshot>("preferences");
+      setData(snapshot);
+      setDraft(snapshot.current);
+    } catch (e) { warn(String(e)); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  // Only the dialog checkbox can change in another notification window.
+  useEffect(() => {
+    setData(old => old && ({ ...old, current: { ...old.current,
+      notifications: { ...old.current.notifications, dialog } } }));
+    setDraft(old => old && ({ ...old, notifications: { ...old.notifications, dialog } }));
+  }, [dialog]);
+
+  const patch = data && draft ? changes(data.current, draft) : {};
+  const dirty = Object.keys(patch).length > 0;
+  const errors = data && draft ? validate(draft, data.os) : {};
+  if (problem) errors[problem] = error;
+
+  function edit(next: Preferences) {
+    warn("");
+    setProblem("");
+    setDraft(next);
+  }
+  const close = useCallback(async () => {
+    try { await action("close"); } catch (e) { warn(String(e)); }
+  }, []);
+  useEffect(() => {
+    function dismiss(event: Event) {
+      if (event instanceof KeyboardEvent && event.key !== "Escape") return;
+      if (busy.current || prompt) return;
+      if (dirty) ask("discard");
+      else void close();
+    }
+    window.addEventListener("keydown", dismiss);
+    window.addEventListener("settings-close", dismiss);
+    return () => {
+      window.removeEventListener("keydown", dismiss);
+      window.removeEventListener("settings-close", dismiss);
+    };
+  }, [dirty, prompt, close]);
+
+  async function save(exit: boolean, focus: (key: string) => void) {
+    if (!data || busy.current) return;
+    if (!dirty) return exit ? close() : undefined;
+    const invalid = Object.keys(errors).find(key => key !== problem);
+    if (invalid) return focus(invalid);
+    busy.current = true;
+    setPending(true);
+    warn("");
+    setProblem("");
+    try {
+      const current = await action<Preferences>("settings", patch);
+      setData({ ...data, current });
+      setDraft(current);
+      if (exit) await close();
+    } catch (e) {
+      const message = String(e);
+      const field = /^(directory|categories\.[^:]+|rate): (.*)/.exec(message);
+      warn(field ? field[2] : message);
+      if (field) {
+        setProblem(field[1]);
+        focus(field[1]);
+      }
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+  return { data, draft, edit, dirty, pending, load, errors, error: problem ? "" : error, warn,
+    prompt, ask, close, save };
 }
 
 export type Sample = { time: number; speed: number };

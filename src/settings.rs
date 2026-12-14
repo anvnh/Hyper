@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::{ensure, Context};
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -53,6 +54,111 @@ fn origin_default() -> usize {
 }
 fn default_timeout() -> u64 {
     60
+}
+
+fn values(s: &App, db: &Connection) -> R<Value> {
+    let mut data = json!(Settings::load(db)?);
+    data["directory"] = json!(management::default_folder(db)?
+        .as_ref()
+        .unwrap_or(&s.folder));
+    data["categories"] = json!(category::folders(db)?);
+    data["rate"] = json!(db.query_row("SELECT rate FROM prefs", [], |row| row.get::<_, u64>(0))?);
+    Ok(data)
+}
+
+fn defaults(s: &App) -> Value {
+    let mut data = json!(Settings::default());
+    data["directory"] = json!(s.folder);
+    data["categories"] = json!({});
+    data["rate"] = json!(0);
+    data
+}
+
+pub fn snapshot(s: &App, win: &tauri::WebviewWindow) -> R<Value> {
+    let current = values(s, &s.db.lock().unwrap())?;
+    Ok(json!({
+        "current": current, "defaults": defaults(s), "rules": category::RULES,
+        "registration": *s.native_status.lock().unwrap(),
+        "version": win.app_handle().package_info().version.to_string(),
+        "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+    }))
+}
+
+pub fn apply(s: &Shared, changes: Value) -> R<Value> {
+    let patch = changes.as_object().context("Invalid settings")?;
+    let rate = patch
+        .get("rate")
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| *n <= 10_000_000)
+                .context("rate: Enter 0–10000000 KiB/s")
+        })
+        .transpose()?;
+    let folder = patch
+        .get("directory")
+        .map(|v| management::directory(v.as_str().context("Expected a folder")?))
+        .transpose()
+        .context("directory")?;
+    let categories = patch
+        .get("categories")
+        .map(category::validate)
+        .transpose()?;
+    let mut db = s.db.lock().unwrap();
+    let tx = db.transaction()?;
+    // Merge only edited fields while holding the same lock as the completion checkbox.
+    let mut next = values(s, &tx)?;
+    for (key, value) in patch {
+        ensure!(next.get(key).is_some(), "Unknown setting");
+        if matches!(key.as_str(), "notifications" | "progress") {
+            for (name, item) in value.as_object().context("Invalid preference group")? {
+                ensure!(next[key].get(name).is_some(), "Unknown preference");
+                next[key][name] = item.clone();
+            }
+        } else if key != "categories" {
+            next[key] = value.clone();
+        }
+    }
+    let cfg = serde_json::from_value::<Settings>(next.clone())?.validate()?;
+    let (previous, client) = s.config.lock().unwrap().clone();
+    let client = if (cfg.connect, cfg.read) == (previous.connect, previous.read) {
+        client
+    } else {
+        cfg.client()?
+    };
+    cfg.save(&tx)?;
+    if let Some(paths) = categories {
+        category::save(&tx, paths)?;
+        next["categories"] = json!(category::folders(&tx)?);
+    }
+    if let Some(path) = folder {
+        tx.execute(
+            "INSERT OR REPLACE INTO destination(id,path) VALUES(1,?)",
+            [path.to_string_lossy().as_ref()],
+        )?;
+        next["directory"] = json!(path);
+    }
+    if let Some(n) = rate {
+        tx.execute("UPDATE prefs SET rate=?", [n])?;
+    }
+    tx.commit()?;
+    *s.config.lock().unwrap() = (cfg, client);
+    if let Some(n) = rate {
+        s.rate.set(n);
+    }
+    drop(db);
+    if cfg.theme != previous.theme || cfg.notifications.dialog != previous.notifications.dialog {
+        appearance::changed(s);
+    }
+    if cfg.progress.always_on_top != previous.progress.always_on_top {
+        s.windows.pin(cfg.progress.always_on_top);
+    }
+    if rate.is_some() || patch.contains_key("directory") {
+        if let Some(events) = s.events.lock().unwrap().clone() {
+            let _ = events.send(json!({"refresh":true}));
+        }
+    }
+    s.wake.notify_one();
+    Ok(next)
 }
 
 impl Default for Settings {
@@ -127,5 +233,103 @@ impl Settings {
             .connect_timeout(Duration::from_secs(self.connect))
             .read_timeout(Duration::from_secs(self.read));
         Ok(builder.build()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_merge_and_defaults_preserve_queued_destinations() -> R<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("profile.sqlite");
+        let s = App::new(database(file.clone())?, tmp.path().into(), 0, None)?;
+        let original = defaults(&s);
+        assert_eq!(values(&s, &s.db.lock().unwrap())?, original);
+        let music = tmp.path().join("Music 資料");
+        let dir = tmp.path().join("Other downloads");
+        let edited = json!({
+            "directory":dir, "categories":{"Music":music}, "rate":321, "theme":"dark",
+            "notifications":{"completed":true, "failed":false, "dialog":true},
+            "progress":{"show":false, "alwaysOnTop":true, "closeOnComplete":false, "rememberBounds":false},
+            "connections":4, "maximum":12, "origin":16, "concurrent":5,
+            "retries":2, "backoff":3, "connect":25, "read":45, "confirmation_timeout":0
+        });
+        assert_eq!(apply(&s, edited.clone())?, edited);
+        assert_eq!(values(&s, &database(file.clone())?)?, edited);
+        assert_eq!(s.rate.get(), 321);
+        let add = || ipc::handle(&s, "add", json!({"url":"https://example.invalid/song.mp3"}));
+        add()?;
+        progress::set_limit(&s, 1, 42)?;
+        appearance::set_dialog(&s, false)?;
+        ipc::handle(&s, "rate", json!(123))?;
+        let next = apply(
+            &s,
+            json!({"notifications":{"failed":true},"categories":{"Programs":dir}}),
+        )?;
+        assert_eq!(
+            next["notifications"],
+            json!({"completed":true,"failed":true,"dialog":false})
+        );
+        assert_eq!(next["rate"], 123);
+        assert_eq!(next["progress"], edited["progress"]);
+        assert_eq!(next["categories"], json!({"Programs":dir,"Music":music}));
+        apply(&s, json!({"categories":{"Music":""}}))?;
+        add()?;
+        let mut reset = original.clone();
+        reset["categories"] = json!({"Programs":""});
+        assert_eq!(apply(&s, reset)?, original);
+        let db = database(file)?;
+        assert_eq!(values(&s, &db)?, original);
+        assert_eq!(read(&db, 1)?.directory, Some(music));
+        assert_eq!(read(&db, 2)?.directory, Some(dir));
+        assert_eq!(progress::limit(&db, 1)?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_and_failed_saves_leave_runtime_and_database_unchanged() -> R<()> {
+        let tmp = tempfile::tempdir()?;
+        let s = App::new(
+            database(tmp.path().join("profile.sqlite"))?,
+            tmp.path().into(),
+            0,
+            None,
+        )?;
+        for invalid in [
+            json!({"rate":-1}),
+            json!({"rate":10_000_001}),
+            json!({"rate":0.5}),
+            json!({"maximum":7}),
+            json!({"connections":0}),
+            json!({"origin":33}),
+            json!({"concurrent":0}),
+            json!({"retries":6}),
+            json!({"backoff":61}),
+            json!({"connect":0}),
+            json!({"read":3601}),
+            json!({"confirmation_timeout":90}),
+            json!({"directory":"relative"}),
+            json!({"categories":{"Music":"relative"}}),
+            json!({"notifications":{"dialog":1}}),
+            json!({"progress":{"unknown":true}}),
+        ] {
+            assert!(apply(&s, invalid).is_err());
+        }
+        s.db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_rate BEFORE UPDATE ON prefs BEGIN SELECT RAISE(ABORT,'failed'); END;"
+        )?;
+        let patch = json!({"rate":42, "theme":"dark", "directory":tmp.path().join("new"),
+            "categories":{"Music":tmp.path()}});
+        assert!(apply(&s, patch.clone()).is_err());
+        assert_eq!(values(&s, &s.db.lock().unwrap())?, defaults(&s));
+        assert_eq!(s.config.lock().unwrap().0, Settings::default());
+        assert_eq!(s.rate.get(), 0);
+        s.db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_rate")?;
+        assert_eq!(apply(&s, patch)?["rate"], 42);
+        Ok(())
     }
 }

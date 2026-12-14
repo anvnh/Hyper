@@ -100,10 +100,62 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Windows {
     pub(super) handle: OnceLock<AppHandle>,
+    opening_settings: AtomicBool,
     slots: Mutex<HashMap<i64, Slot>>,
 }
 
 impl Windows {
+    pub fn settings(&self, s: &Shared) -> R<()> {
+        if self.opening_settings.swap(true, Relaxed) {
+            return Ok(());
+        }
+        let result = self.show_settings(s);
+        self.opening_settings.store(false, Relaxed);
+        result
+    }
+
+    fn show_settings(&self, s: &Shared) -> R<()> {
+        let app = self
+            .handle
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Desktop unavailable"))?;
+        if let Some(win) = app.get_webview_window("settings") {
+            win.unminimize()?;
+            win.show()?;
+            win.set_focus()?;
+            return Ok(());
+        }
+        let win = builder(app, s, "settings", "frontend/settings.html")
+            .title("Settings — Hyper")
+            .visible(false)
+            .inner_size(850., 640.)
+            .min_inner_size(640., 440.)
+            .prevent_overflow()
+            .center()
+            .build()?;
+        let handle = app.clone();
+        win.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(win) = handle.get_webview_window("settings") {
+                    if win
+                        .eval("window.dispatchEvent(new Event('settings-close'))")
+                        .is_ok()
+                    {
+                        api.prevent_close();
+                    }
+                }
+            }
+        });
+        let _ = win.set_icon(tauri::include_image!("icons/128x128.png"));
+        appearance::prepare(&win, s);
+        if let Err(e) = win.show() {
+            let _ = win.destroy();
+            return Err(e.into());
+        }
+        win.set_focus()?;
+        Ok(())
+    }
+
     pub fn completed(&self, id: i64, shown: bool, auto_close: bool) {
         if !shown && !auto_close {
             return;

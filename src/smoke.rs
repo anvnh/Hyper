@@ -965,7 +965,7 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
       }
       root.removeAttribute('style');
     "#;
-    timeout(Duration::from_secs(25), async {
+    timeout(Duration::from_secs(45), async {
         let path = PathBuf::from(s.db.lock().unwrap().path().unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let site = format!("http://{}",listener.local_addr()?);
@@ -979,6 +979,7 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         let query = format!("?{}", format!("file={}&", "a".repeat(150)).repeat(8).trim_end_matches('&'));
         let mut cfg = json!(Settings::default());
         cfg["directory"] = json!(s.folder.join("nested-folder-".repeat(3)));
+        cfg["categories"] = json!({"Music":s.folder.join("Music")});
         cfg["theme"] = json!("dark");
         cfg["notifications"]["failed"] = json!(false);
         ipc::handle(s,"settings",cfg)?;
@@ -1027,6 +1028,72 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         while progress::limit(&s.db.lock().unwrap(),1)? != 512 {
             sleep(Duration::from_millis(50)).await;
         }
+        let settings = || desktop.get_webview_window("settings");
+        ipc::handle(s, "openSettings", Value::Null)?;
+        let prefs = settings().unwrap();
+        prefs.minimize()?;
+        ipc::handle(s, "openSettings", Value::Null)?;
+        ensure!(prefs == settings().unwrap());
+        prefs.set_size(tauri::LogicalSize::new(640.,440.))?;
+        prefs.eval(r#"(async()=>{
+            const wait=()=>new Promise(r=>setTimeout(r,50));
+            const button=name=>[...document.querySelectorAll('button')].find(b=>b.textContent===name);
+            while(!button('Apply') || document.documentElement.dataset.theme!=='dark') await wait();
+            if(!button('Apply').disabled)return;
+            try { await window.__TAURI_INTERNALS__.invoke('action',{op:'list',arg:{}}); return } catch {}
+            for(const b of document.querySelectorAll('nav button')){
+                b.click(); await wait();
+                const main=document.querySelector('main'),footer=document.querySelector('footer');
+                if(main.scrollWidth>main.clientWidth+1 || footer.getBoundingClientRect().bottom>innerHeight+1)return;
+            }
+            button('Restore defaults').click(); await wait();
+            if(!document.querySelector('dialog[open]'))return;
+            button('Go back').click(); await wait();
+            button('Connection').click(); await wait();
+            const maximum=()=>document.querySelector('[data-setting=maximum] input');
+            maximum().stepDown(25); maximum().dispatchEvent(new Event('input',{bubbles:true})); await wait();
+            button('General').click(); await wait();
+            button('Apply').click(); await wait();
+            if(!document.querySelector('main [role=alert]'))return;
+            maximum().stepUp(25); maximum().dispatchEvent(new Event('input',{bubbles:true})); await wait();
+            button('Progress Windows').click(); await wait();
+            const boxes=document.querySelectorAll('input[type=checkbox]');
+            boxes[3].click(); await wait();
+            button('Apply').click();
+            while(!button('Apply').disabled || button('Cancel').disabled) await wait();
+            boxes[2].click(); await wait();
+            window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'})); await wait();
+            if(!document.querySelector('dialog[open]'))return;
+            button('Go back').click(); await wait();
+            window.dispatchEvent(new Event('settings-close')); await wait();
+            if(!document.querySelector('dialog[open]'))return;
+            button('Go back').click(); await wait();
+            button('Cancel').click();
+        })()"#)?;
+        while settings().is_some() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let saved = s.config.lock().unwrap().0.progress;
+        ensure!(!saved.remember_bounds && saved.close_on_complete);
+        ensure!(desktop.get_webview_window("progress-1").is_some());
+        ensure!(read(&s.db.lock().unwrap(),1)?.status == "Downloading");
+        // Reopen before the completion checkbox changes in another window.
+        ipc::handle(s, "openSettings", Value::Null)?;
+        settings().unwrap().eval(r#"(async()=>{
+            const wait=()=>new Promise(r=>setTimeout(r,50));
+            const button=name=>[...document.querySelectorAll('button')].find(b=>b.textContent===name);
+            while(!button('Progress Windows'))await wait();
+            button('Progress Windows').click(); await wait();
+            const progress=document.querySelectorAll('input[type=checkbox]');
+            if(progress[3].checked || !progress[2].checked)return;
+            progress[3].click(); await wait();
+            button('Notifications').click(); await wait();
+            const boxes=document.querySelectorAll('input[type=checkbox]');
+            while(boxes[0].checked)await wait();
+            button('Appearance').click(); await wait();
+            document.querySelector('input[value=light]').click(); await wait();
+            button('OK').click();
+        })()"#)?;
         stream.write_all(b"0\r\n\r\n").await?;
         let job = status(s, 1, "Complete").await?;
         ensure!(job.category == "Documents" && std::fs::read(job.destination(&s.folder)?)? == b"hello");
@@ -1048,12 +1115,11 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
             {LAYOUT}
             document.querySelector('input[type=checkbox]').click();
         }},100)}})()"#))?;
-        while s.config.lock().unwrap().0.notifications.dialog {
+        while s.config.lock().unwrap().0.notifications.dialog || settings().is_some() {
             sleep(Duration::from_millis(50)).await;
         }
         let mut next = s.config.lock().unwrap().0;
-        next.theme = settings::Theme::Light;
-        ipc::handle(s, "settings", json!(next))?;
+        ensure!(next.theme == settings::Theme::Light && next.progress.remember_bounds);
         for (window, command) in [
             (desktop.get_webview_window("main").unwrap(), "window.__TAURI_INTERNALS__.invoke('action',{op:'rate',arg:13})"),
             (progress.clone(), "window.__TAURI_INTERNALS__.invoke('action',{op:'limit',arg:{id:1,kib:256}})"),

@@ -6,6 +6,17 @@ function loadHelpers(file,globals={}){
  vm.runInNewContext(code,{exports,...globals})
  return exports
 }
+const {changes,validate}=loadHelpers('preferences.ts')
+const options={directory:'C:\\My files',categories:{Music:'C:\\Music'},notifications:{dialog:true,failed:false},
+ rate:0,connections:8,maximum:32,origin:32,concurrent:3,retries:5,backoff:1,connect:15,read:30,confirmation_timeout:60}
+assert.equal(Object.keys(validate(options,'windows')).length,0)
+assert.equal(JSON.stringify(changes(options,{...options,categories:{Music:options.categories.Music,Programs:''}})),'{}')
+assert.equal(JSON.stringify(changes(options,{...options,categories:{},notifications:{dialog:true,failed:true}})),
+ '{"categories":{"Music":""},"notifications":{"failed":true}}')
+for(const [key,value] of Object.entries({directory:'relative',connections:9,rate:NaN,origin:0,
+ concurrent:1.5,retries:6,backoff:-1,connect:3601,read:0,confirmation_timeout:90}))
+ assert.ok(validate({...options,maximum:8,[key]:value},'windows')[key])
+assert.ok(validate({...options,categories:{Music:'relative'}},'linux')['categories.Music'])
 async function completionActions(){
  const calls=[],errors=[]
  let escape,fail=true

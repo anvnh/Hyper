@@ -104,28 +104,29 @@ mod tests {
         );
         assert!(cfg.progress.close_on_complete && !cfg.progress.show);
         assert_eq!(cfg.connections, 3);
-        let subscribers = ["main", "confirm-1", "progress-2", "complete-3"].map(|label| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            s.appearance
-                .register(
-                    &s,
-                    label,
-                    Channel::new(move |body| {
-                        let InvokeResponseBody::Json(data) = body else {
-                            panic!()
-                        };
-                        tx.send(serde_json::from_str::<Value>(&data).unwrap())
-                            .unwrap();
-                        Ok(())
-                    }),
-                )
-                .unwrap();
-            assert_eq!(
-                rx.try_recv().unwrap(),
-                json!({"theme":"system","dialog":true})
-            );
-            rx
-        });
+        let subscribers =
+            ["main", "confirm-1", "progress-2", "complete-3", "settings"].map(|label| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                s.appearance
+                    .register(
+                        &s,
+                        label,
+                        Channel::new(move |body| {
+                            let InvokeResponseBody::Json(data) = body else {
+                                panic!()
+                            };
+                            tx.send(serde_json::from_str::<Value>(&data).unwrap())
+                                .unwrap();
+                            Ok(())
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    json!({"theme":"system","dialog":true})
+                );
+                rx
+            });
         cfg.notifications.completed = true;
         cfg.notifications.failed = false;
         for theme in [Theme::Dark, Theme::Light, Theme::System] {
@@ -138,8 +139,10 @@ mod tests {
             assert_eq!(Settings::load(&database(file.clone())?)?, cfg);
         }
         s.appearance.remove("progress-2");
+        s.appearance.remove("settings");
         set_dialog(&s, false)?;
         assert!(subscribers[2].try_recv().is_err());
+        assert!(subscribers[4].try_recv().is_err());
         assert_eq!(subscribers[0].try_recv()?["dialog"], false);
         drop(s);
         cfg.notifications.dialog = false;

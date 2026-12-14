@@ -25,6 +25,14 @@ Cancelling a download or removing unfinished downloads from history asks for con
 
 Hyper limits each segmented download to 65,536 segments to bound memory use. This also applies when reopening saved segments. If a plan exceeds that limit, the download fails and Hyper keeps its partial file.
 
+## Settings
+
+Choose **Settings** in the sidebar to open the resizable Settings window. Choosing it again brings the same window forward. **General** summarizes the draft. **Downloads** controls the default folder, global speed and simultaneous transfers. **Connection** covers parallel requests, timeouts and retries. **Browser Integration** shows host registration at startup and the offer timeout. **Categories** routes new files by extension. **Progress Windows**, **Notifications** and **Appearance** control window behavior, alerts and theme. **About** lists the version, platform, project link and icon credits.
+
+**Apply** saves your edits and keeps Settings open. **OK** saves and closes. **Cancel** discards only unapplied edits. Escape and the window close button ask before discarding edits. **Restore defaults** updates the draft and asks before clearing custom category folders. Apply or OK commits the reset. History, queues, files and individual transfer settings stay intact.
+
+Only edited fields are saved. If two windows edit the same field, the last saved edit wins. The completion dialog checkbox stays synchronized with Settings. Theme, global speed and always-on-top changes take effect on save. The scheduler uses the new concurrency limit when starting work and checks the shared origin limit for new requests. Per-file connections, timeouts and retries apply on start or resume. Changing folders affects new downloads only. Explicit destinations take priority over category folders, which inherit the default when blank.
+
 ## Progress windows
 
 Hyper opens a native progress window when the scheduler starts or resumes a download. Close the window to keep downloading in the background. Double-click the transfer or choose **Show progress** from its menu to reopen it. Reopening focuses the existing window if it is already open. **Settings → Progress windows** controls automatic opening, always on top, closing after completion, and remembering each window’s size and position. Automatic opening, automatic closing and remembering bounds are enabled by default.
@@ -43,7 +51,9 @@ Choose **System**, **Light** or **Dark** in **Settings → Appearance**. Saving 
 
 ## Browser integration
 
-Reload the unpacked extension when updating Hyper. Eligible browser downloads open a **Download file** window with an editable name, category, destination and queue. Configure **Settings → Category folders** to route files by extension. Choose **Download later** for a paused job. Closing the window or choosing **Keep in browser** lets the browser continue. **Cancel** stops the download.
+Reload the unpacked extension when updating Hyper. Eligible browser downloads open a **Download file** window with an editable name, category, destination and queue. Configure **Settings → Categories** to route files by extension. Choose **Download later** for a paused job. Closing the window or choosing **Keep in browser** lets the browser continue. **Cancel** stops the download.
+
+Native host registration does not establish a live browser connection. **No timeout** keeps manual offers open. Intercepted downloads still return to the browser after 60 seconds with this option, and browser APIs may release a held request earlier. Expiry lets the browser continue without Hyper starting or cancelling the transfer.
 
 Load the chrome directory as an unpacked extension in Chrome or Chromium. Firefox developers can load firefox/manifest.json temporarily from about:debugging. Distribution may require signing. Open the extension toolbar to check connectivity, configure exclusions or bypass a transfer. Manual Send link to Hyper works without automatic interception.
 
@@ -53,7 +63,7 @@ After interruption check the browser and Hyper's Review entries before restartin
 
 ## Verification
 
-Run the debug binary with `--test-confirmation-windows` to exercise simultaneous Tauri windows in a temporary profile. The test closes one offer, submits the other through the embedded page, checks the loopback download, progress and completion windows, switches themes across open windows and verifies the completion opt-out. It also backs out of bulk removal and confirms cancellation of two scheduled downloads.
+Run the debug binary with `--test-confirmation-windows` to exercise simultaneous Tauri windows in a temporary profile. The test closes one offer, submits the other through the embedded page, checks the loopback download, progress and completion windows, switches themes across open windows and verifies the completion opt-out. It checks Settings navigation, validation, Apply, Cancel and OK while a download is active or completing. It also backs out of bulk removal and confirms cancellation of two scheduled downloads.
 
 Run `npm run test:browser` for simulated extension APIs, then `cargo fmt --check`, `cargo check`, `cargo clippy`, `cargo test` and `cargo build --release`. Run the debug binary with `--screenshot check.png` for isolated loopback checks, migration tests and a window capture. See BENCHMARK.md for measurement details and limitations.
 

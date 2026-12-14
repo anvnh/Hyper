@@ -105,6 +105,29 @@ button{transition:background .15s}
 .transfer-window>div{min-height:0;overflow:auto;overflow-wrap:anywhere}
 .transfer-window>footer{flex:none;max-height:55vh;overflow:auto}
 .transfer-window fieldset{min-width:0}
+.settings { line-height: 1.45 }
+.settings nav button[aria-current] { background: var(--selected); color: var(--accent); font-weight: 600 }
+.settings section {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  overflow-wrap: anywhere;
+}
+.settings section > * + * { margin-top: 15px }
+.settings h2, .settings b { font-weight: 600 }
+.settings small { display: block; margin-top: 3px; line-height: 1.5 }
+.settings .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px }
+.settings .setting-row > span:last-child { flex-shrink: 0 }
+.settings .category-path + .category-path { border-top: 1px solid var(--border); padding-top: 15px }
+.settings input[aria-invalid=true] { border-color: var(--error) }
+.settings button:disabled { cursor: default }
+@media (max-width: 720px) {
+  .settings nav { width: 200px; padding: 8px }
+  .settings main { padding: 16px }
+  .settings section { padding: 14px }
+  .settings .setting-row { flex-wrap: wrap; gap: 6px }
+}
 .indeterminate{width:35%;animation:transfer-wait 1.5s ease-in-out infinite alternate}
 @keyframes transfer-wait{to{transform:translateX(186%)}}
 @media(prefers-reduced-motion:reduce){.indeterminate{animation:none}}

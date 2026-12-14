@@ -45,8 +45,6 @@ export type Completion = Pick<Job, "name" | "directory" | "size"> & {
   available: boolean;
 };
 export type Model = {
-  nativeStatus?: string;
-  settings?: Options;
   speeds: Record<number, number>;
   page: number;
   pages: number;

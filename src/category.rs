@@ -1,6 +1,6 @@
 //! Category routing is resolved once, when the user chooses a destination.
 use super::*;
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use std::collections::BTreeMap;
 
 pub const RULES: &[(&str, &str)] = &[
@@ -52,24 +52,32 @@ pub fn folders(db: &Connection) -> R<Folders> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-pub fn validate(value: &Value) -> R<Folders> {
-    let mut paths = Folders::new();
+type Edits = BTreeMap<String, Option<PathBuf>>;
+
+pub fn validate(value: &Value) -> R<Edits> {
+    let mut paths = Edits::new();
     for (key, path) in serde_json::from_value::<BTreeMap<String, String>>(value.clone())? {
         ensure!(known(&key), "Unknown download category");
-        if !path.trim().is_empty() {
-            paths.insert(key, management::directory(&path)?);
-        }
+        let folder = if path.trim().is_empty() {
+            None
+        } else {
+            Some(management::directory(&path).with_context(|| format!("categories.{key}"))?)
+        };
+        paths.insert(key, folder);
     }
     Ok(paths)
 }
 
-pub fn save(tx: &Connection, paths: Folders) -> R<()> {
-    tx.execute("DELETE FROM category_folders", [])?;
+pub fn save(tx: &Connection, paths: Edits) -> R<()> {
     for (key, path) in paths {
-        tx.execute(
-            "INSERT INTO category_folders VALUES(?,?)",
-            rusqlite::params![key, path.to_string_lossy()],
-        )?;
+        if let Some(path) = path {
+            tx.execute(
+                "INSERT OR REPLACE INTO category_folders VALUES(?,?)",
+                rusqlite::params![key, path.to_string_lossy()],
+            )?;
+        } else {
+            tx.execute("DELETE FROM category_folders WHERE category=?", [key])?;
+        }
     }
     Ok(())
 }

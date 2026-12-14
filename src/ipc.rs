@@ -36,6 +36,25 @@ pub(crate) async fn action(
     op: String,
     arg: Value,
 ) -> Result<Value, String> {
+    if window.label() == "settings" {
+        let state = s.inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || match op.as_str() {
+            "preferences" => settings::snapshot(&state, &window),
+            "settings" => settings::apply(&state, arg),
+            "repository" => {
+                open::that_detached("https://github.com/anvnh/Hyper")?;
+                Ok(Value::Null)
+            }
+            "close" => {
+                window.destroy()?;
+                Ok(Value::Null)
+            }
+            _ => anyhow::bail!("Unavailable in this window"),
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"));
+    }
     if let Some(id) = completion::window_id(window.label()) {
         let state = s.inner().clone();
         return tauri::async_runtime::spawn_blocking(move || {
@@ -171,34 +190,8 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
                 }
             }
         }
-        "settings" => {
-            let categories = arg.get("categories").map(category::validate).transpose()?;
-            let folder = arg["directory"]
-                .as_str()
-                .map(management::directory)
-                .transpose()?;
-            let cfg = serde_json::from_value::<Settings>(arg)?.validate()?;
-            let client = cfg.client()?;
-            {
-                let mut db = s.db.lock().unwrap();
-                let tx = db.transaction()?;
-                cfg.save(&tx)?;
-                if let Some(categories) = categories {
-                    category::save(&tx, categories)?;
-                }
-                if let Some(path) = folder {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO destination(id,path) VALUES(1,?)",
-                        [path.to_string_lossy().as_ref()],
-                    )?;
-                }
-                tx.commit()?;
-                *s.config.lock().unwrap() = (cfg, client);
-            }
-            appearance::changed(s);
-            s.windows.pin(cfg.progress.always_on_top);
-            s.wake.notify_one();
-        }
+        "openSettings" => s.windows.settings(s)?,
+        "settings" => return settings::apply(s, arg),
         "rate" => {
             let n = arg.as_u64().unwrap_or(0).min(10_000_000);
             let db = s.db.lock().unwrap();

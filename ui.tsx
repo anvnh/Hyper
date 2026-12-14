@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { action } from "./api";
 import { useHistory } from "./hooks";
 import type { Job, Menu } from "./types";
-import { Directory, Preferences, Confirm, RefreshLink } from "./dialogs";
+import { Directory, Confirm, RefreshLink } from "./dialogs";
 import { TransferRow } from "./TransferRow";
 import { speedText, busy, canPause, canResume, canCancel, needsConfirmation, tabs } from "./utils";
 import {
@@ -60,7 +60,6 @@ function App() {
       return () => clearTimeout(id);
     }
   }, [notice]);
-  const [preferences, showPreferences] = useState(false);
   const [tab, select] = useState(0),
     [url, link] = useState(""),
     [query, search] = useState(""),
@@ -215,19 +214,6 @@ function App() {
           {notice}
         </div>
       )}
-      {preferences && data.settings && (
-        <Preferences
-          nativeStatus={data.nativeStatus}
-          initial={data.settings}
-          folder={data.folder}
-          error={error}
-          close={() => {
-            showPreferences(false);
-            warn("");
-          }}
-          save={(options) => call("settings", options)}
-        />
-      )}
       <aside className="w-52 shrink-0 bg-sidebar border-r flex flex-col p-4">
         <div className="flex items-center gap-3 text-2xl font-bold tracking-tight px-2 my-4">
           <img
@@ -310,7 +296,7 @@ function App() {
             className="w-full justify-start gap-2 mb-3 px-0"
             onClick={() => {
               warn("");
-              showPreferences(true);
+              void action("openSettings").catch(e => warn(String(e)));
             }}
           >
             <Settings2 />
