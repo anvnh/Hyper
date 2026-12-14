@@ -33,23 +33,23 @@ export const TransferRow = React.memo(function TransferRow({
           ? "Scheduled"
           : j.status;
   const color = complete
-    ? "text-green-700"
+    ? "text-success"
     : failed
-      ? "text-red-700"
+      ? "text-error"
       : paused
-        ? "text-amber-700"
+        ? "text-warning"
         : active || finalizing
-          ? "text-teal-700"
-          : "text-slate-500";
+          ? "text-accent"
+          : "text-muted";
   const fill = complete
-    ? "bg-green-600"
+    ? "bg-success"
     : failed
-      ? "bg-red-600"
+      ? "bg-error"
       : paused
-        ? "bg-amber-500"
+        ? "bg-warning"
         : active || finalizing
-          ? "bg-teal-600"
-          : "bg-slate-300";
+          ? "bg-progress"
+          : "bg-inactive";
   const percent = percentDone(j);
   return (
     <div
@@ -69,13 +69,13 @@ export const TransferRow = React.memo(function TransferRow({
       }}
       className={
         "flex items-center border-b last:border-0 p-5 " +
-        (selected ? "bg-teal-50" : "hover:bg-slate-50")
+        (selected ? "bg-selected" : "hover:bg-hover")
       }
     >
       <input
         aria-label={"Select " + j.name}
         type="checkbox"
-        className="mr-3 accent-teal-700"
+        className="mr-3 accent-accent"
         checked={selected}
         onChange={() => toggle(j.id)}
       />
@@ -96,10 +96,10 @@ export const TransferRow = React.memo(function TransferRow({
             {complete && <CheckCircle2 className="w-4 h-4" />}
             {label}
           </span>
-          <span className="truncate text-slate-500">· {j.queue}</span>
+          <span className="truncate text-muted">· {j.queue}</span>
         </div>
         {j.status === "Review" && (
-          <div className="truncate text-teal-700" title={j.url}>
+          <div className="truncate text-accent" title={j.url}>
             {new URL(j.url).hostname}
           </div>
         )}
@@ -107,11 +107,11 @@ export const TransferRow = React.memo(function TransferRow({
           <small>{new Date(j.at * 1000).toLocaleString()}</small>
         )}
         {j.resumable === false && (
-          <p className="text-xs text-amber-800 mt-1">{restartNotice(j)}</p>
+          <p className="text-xs text-warning mt-1">{restartNotice(j)}</p>
         )}
         {failed && (
           <div
-            className="text-xs break-words text-red-700"
+            className="text-xs break-words text-error"
             title={j.status}
           >
             {explain(j.status)}
@@ -120,7 +120,7 @@ export const TransferRow = React.memo(function TransferRow({
       </div>
       <div className="w-[46%] text-xs tabular-nums">
         <div className="flex justify-between gap-1 flex-wrap">
-          <span className="text-slate-600">
+          <span className="text-muted">
             {fmt(j.done)} / {j.size || complete ? fmt(j.size) : "—"}
           </span>
           <strong className={color}>
@@ -131,7 +131,7 @@ export const TransferRow = React.memo(function TransferRow({
           role="progressbar"
           aria-label={j.name}
           aria-valuenow={percent ?? undefined}
-          className="h-1.5 overflow-hidden rounded bg-slate-100 mt-2"
+          className="h-1.5 overflow-hidden rounded bg-track mt-2"
         >
           <div
             className={"h-full rounded " + fill + (percent === null && active ? " indeterminate" : "")}
@@ -140,10 +140,10 @@ export const TransferRow = React.memo(function TransferRow({
         </div>
         {active && (
           <div className="mt-2 flex flex-wrap justify-between gap-1">
-            <span className="font-medium text-teal-700">
+            <span className="font-medium text-accent">
               {speedText(rate)}
             </span>
-            <span className="text-slate-500">
+            <span className="text-muted">
               ETA{" "}
               {rate > 0 && j.size > j.done
                 ? eta((j.size - j.done) / rate)

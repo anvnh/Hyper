@@ -200,7 +200,10 @@ mod tests {
         job.size = (PAGE + 1) as u64;
         save(&db, &job)?;
         for i in 0..=PAGE {
-            db.execute("INSERT INTO segments(job,start,end) VALUES(1,?,?+1)", [i, i])?;
+            db.execute(
+                "INSERT INTO segments(job,start,end) VALUES(1,?,?+1)",
+                [i, i],
+            )?;
         }
         let state = App::new(db, dir.path().into(), 0, None)?;
         set_limit(&state, 1, 384)?;

@@ -35,11 +35,11 @@ export async function capture(d: Model) {
                 const label = doc.createElement("div");
                 label.className = input.className;
                 label.style.cssText =
-                  "display:flex;align-items:center;padding:0 10px;border:1px solid #dae4e8;border-radius:8px;width:" +
+                  "display:flex;align-items:center;padding:0 10px;background:var(--input);border:1px solid var(--input-border);border-radius:8px;width:" +
                   rect.width +
                   "px;height:" +
                   rect.height +
-                  "px;color:#526676";
+                  "px;color:var(--muted)";
                 label.textContent =
                   input.value || input.placeholder || "Choose date and time";
                 input.replaceWith(label);

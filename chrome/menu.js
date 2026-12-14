@@ -58,10 +58,10 @@ async function current(id) {
 function paused(item){
   return item?.paused && (item.state==='in_progress'||(item.state==='interrupted'&&item.canResume))
 }
-async function resume(id) {
+async function resume({id,start}) {
   if(id==null)return
   const item=await current(id)
-  if(paused(item))await api.downloads.resume(id)
+  if(paused(item)&&item.startTime===start)await api.downloads.resume(id)
 }
 // Only a reason is retained. Never persist request URLs or headers for diagnostics.
 const decision=reason=>api.storage.session.set({lastDecision:reason}).catch(()=>{})
@@ -197,16 +197,24 @@ async function remember(t,p){
 }
 async function recoverOne(t) {
   if(handling.has(t))return
+  try {
+    await recoverEntry(t)
+  } catch {
+    try {await api.alarms.create(key(t),{when:Date.now()+60000})}
+    catch {await decision('Recovery pending. Check browser downloads.')}
+  }
+}
+async function recoverEntry(t) {
   const entry=(await api.storage.local.get(key(t)))[key(t)]
   if(!entry){await forget(t);return}
   const item=await current(entry.id)
   if(entry.phase!=='cancelled'&&(!item||item.startTime!==entry.start)){await forget(t);return}
   if(entry.phase==='cancelled'){
     const r=await native({op:'commit',token:t,later:entry.later})
-    if(!r.ok){await api.alarms.create(key(t),{when:Date.now()+60000});return}
+    if(!r.ok)throw Error('Commit pending')
   } else if(paused(item)||item.state==='in_progress'||item.state==='complete'){
     if(entry.phase==='accepted'||entry.phase==='preparing')await native({op:'abort',token:t})
-    if(paused(item))await resume(entry.id)
+    if(paused(item))await resume(entry)
   }
   // If an accepted download was interrupted before cancel was acknowledged,
   // leave the durable Review record for the user.
@@ -236,7 +244,7 @@ async function release(t) {
     }
     await native({op:'abort',token:t})
   }
-  if(p.id!=null && (await current(p.id))?.startTime===p.start)await resume(p.id)
+  await resume(p)
   await forget(t)
 }
 // A user cancellation ends this offer. It is never a handoff or a reason

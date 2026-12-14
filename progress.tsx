@@ -21,7 +21,7 @@ function SpeedGraph({ samples }: { samples: Sample[] }) {
   const line = points.map(({ x, y }) => x.toFixed(1) + "," + y.toFixed(1)).join(" ");
   return (
     <figure className="mt-3">
-      <figcaption className="flex justify-between text-xs text-slate-500 mb-2">
+      <figcaption className="flex justify-between text-xs text-muted mb-2">
         <span>Transfer speed · Last 30 seconds</span>
         <span className="tabular-nums">Peak {speedText(peak)}</span>
       </figcaption>
@@ -29,15 +29,15 @@ function SpeedGraph({ samples }: { samples: Sample[] }) {
         role="img" aria-label="Recent download speed">
         <defs>
           <linearGradient id="area" x1="0" y1="0" x2="0" y2="1">
-            <stop stopColor="#14b8a6" stopOpacity=".28" />
-            <stop offset="1" stopColor="#14b8a6" stopOpacity=".03" />
+            <stop stopColor="var(--graph-area)" stopOpacity=".28" />
+            <stop offset="1" stopColor="var(--graph-area)" stopOpacity=".03" />
           </linearGradient>
         </defs>
-        {[6, 29, 52, 76].map(y => <path key={y} d={`M0 ${y}H480`} stroke="#e2e8f0" strokeDasharray={y === 76 ? "" : "3 4"} />)}
+        {[6, 29, 52, 76].map(y => <path key={y} d={`M0 ${y}H480`} stroke="var(--graph-grid)" strokeDasharray={y === 76 ? "" : "3 4"} />)}
         {points.length > 0 && <>
           <polygon points={`${points[0].x},76 ${line} 480,76`} fill="url(#area)" />
-          <polyline points={line} stroke="#0d9488" strokeWidth="2" strokeLinejoin="round" fill="none" />
-          <circle cx="478" cy={points[points.length - 1].y} r="2.5" fill="#0f766e" />
+          <polyline points={line} stroke="var(--graph-line)" strokeWidth="2" strokeLinejoin="round" fill="none" />
+          <circle cx="478" cy={points[points.length - 1].y} r="2.5" fill="var(--accent)" />
         </>}
       </svg>
     </figure>
@@ -50,7 +50,7 @@ function Segments({ job, change }: { job: Progress; change: (page: number) => vo
   const columns = Math.ceil(cells / Math.ceil(cells / 16));
   return (
     <div className="mt-3">
-      <div className="flex items-center justify-between gap-2 text-xs mb-2 text-slate-600">
+      <div className="flex items-center justify-between gap-2 text-xs mb-2 text-muted">
         <span>{job.count === 1 ? "1 segment" : job.count + " segments"}</span>
         {job.pages > 1 && <div className="flex items-center gap-1 tabular-nums">
           <Button className="h-6 px-1" variant="ghost" aria-label="Previous segments"
@@ -66,16 +66,16 @@ function Segments({ job, change }: { job: Progress; change: (page: number) => vo
           const label = `Segment ${start + i + 1} · ${fmt(done)} / ${size ? fmt(size) : "Unknown"}${saved ? " · Verified" : ""}`;
           return <div key={i} role="progressbar" title={label} aria-label={label}
             aria-valuenow={size ? Math.floor(done * 100 / size) : undefined}
-            className="h-3 overflow-hidden rounded-sm bg-slate-100">
-            <div className={saved ? "h-full bg-teal-700" : "h-full bg-teal-400"}
+            className="h-3 overflow-hidden rounded-sm bg-track">
+            <div className={saved ? "h-full bg-verified" : "h-full bg-received"}
               style={{ width: (size ? Math.min(100, done * 100 / size) : 0) + "%" }} />
           </div>;
         })}
       </div>
-      {job.segments.length > 0 && <div className="flex gap-4 mt-2 text-xs text-slate-500">
-        <span><i className="inline-block h-2 w-2 rounded-sm bg-teal-700 mr-1" />Verified</span>
-        <span><i className="inline-block h-2 w-2 rounded-sm bg-teal-400 mr-1" />Received</span>
-        <span><i className="inline-block h-2 w-2 rounded-sm bg-slate-200 mr-1" />Remaining</span>
+      {job.segments.length > 0 && <div className="flex gap-4 mt-2 text-xs text-muted">
+        <span><i className="inline-block h-2 w-2 rounded-sm bg-verified mr-1" />Verified</span>
+        <span><i className="inline-block h-2 w-2 rounded-sm bg-received mr-1" />Received</span>
+        <span><i className="inline-block h-2 w-2 rounded-sm bg-track mr-1" />Remaining</span>
       </div>}
     </div>
   );
@@ -93,12 +93,12 @@ function DownloadWindow() {
     ? eta((job.size - job.done) / job.speed) : "—";
   const resume = job.resumable === true ? "Supported" : job.resumable === false ? "Unavailable" : "Unknown";
   const Icon = complete ? CheckCircle2 : paused ? Pause : ArrowDownToLine;
-  const ink = failed ? "text-red-700" : paused ? "text-amber-800" : "text-teal-800";
-  const tint = failed ? "bg-red-50" : paused ? "bg-amber-50" : "bg-teal-50";
+  const ink = failed ? "text-error" : paused ? "text-warning" : "text-accent";
+  const tint = failed ? "bg-error-soft" : paused ? "bg-warning-soft" : "bg-selected";
   const limit = job.limit ? job.limit.toLocaleString() + " KiB/s" : "Unlimited";
   return (
     <main className="transfer-window">
-      {confirming && <Confirm job={job} cancelDownload close={() => confirm(false)} accept={() => run("cancel")} />}
+      {confirming && <Confirm jobs={[job]} op="cancel" close={() => confirm(false)} accept={() => run("cancel")} />}
       <div className="flex-1 p-5 space-y-3">
         <header className="flex items-center gap-3">
           <div className={"rounded-xl p-3 " + tint + " " + ink}><Icon className="w-6 h-6" /></div>
@@ -110,48 +110,48 @@ function DownloadWindow() {
           </div>
           <strong className="text-3xl tracking-tight font-semibold tabular-nums">{percentText(percent)}</strong>
         </header>
-        <section className="bg-white border rounded-xl shadow-sm p-4">
+        <section className="bg-surface border rounded-xl shadow-sm p-4">
           <div className="flex items-center justify-between gap-2 tabular-nums">
-            <span className="font-semibold">{fmt(job.done)} <span className="font-normal text-slate-500">of {job.size || complete ? fmt(job.size) : "unknown size"}</span></span>
-            <span className="flex items-center gap-1.5 text-xs text-slate-500"><Clock /> ETA {remaining}</span>
+            <span className="font-semibold">{fmt(job.done)} <span className="font-normal text-muted">of {job.size || complete ? fmt(job.size) : "unknown size"}</span></span>
+            <span className="flex items-center gap-1.5 text-xs text-muted"><Clock /> ETA {remaining}</span>
           </div>
           <div role="progressbar" aria-label="Download progress" aria-valuenow={percent ?? undefined}
-            className="h-2.5 overflow-hidden rounded-full bg-slate-100 mt-3">
-            <div className={"h-full rounded-full " + (percent === null && active ? "indeterminate " : "") + (failed ? "bg-red-500" : paused ? "bg-amber-500" : "bg-teal-600")}
+            className="h-2.5 overflow-hidden rounded-full bg-track mt-3">
+            <div className={"h-full rounded-full " + (percent === null && active ? "indeterminate " : "") + (failed ? "bg-error" : paused ? "bg-warning" : "bg-progress")}
               style={{ width: percent === null ? (active ? undefined : "0%") : percent + "%" }} />
           </div>
           <div className="flex items-center justify-between mt-3 tabular-nums">
-            <span className="font-semibold text-teal-700">{speedText(job.speed)}</span>
-            <span className="text-xs text-slate-500">{complete ? "File saved" : "Resume · " + resume}</span>
+            <span className="font-semibold text-accent">{speedText(job.speed)}</span>
+            <span className="text-xs text-muted">{complete ? "File saved" : "Resume · " + resume}</span>
           </div>
-          {job.resumable === false && <p className="mt-2 text-xs text-amber-800">{restartNotice(job)}</p>}
-          {failed && <p className="mt-2 text-sm break-words text-red-700">{explain(job.status)}</p>}
+          {job.resumable === false && <p className="mt-2 text-xs text-warning">{restartNotice(job)}</p>}
+          {failed && <p className="mt-2 text-sm break-words text-error">{explain(job.status)}</p>}
           <div className="mt-3 pt-3 border-t">
-            <button className="flex items-center justify-between w-full font-medium text-slate-600"
+            <button className="flex items-center justify-between w-full font-medium text-muted"
               aria-expanded={expanded} onClick={() => expand(!expanded)}>
               Transfer details <ChevronDown className={expanded ? "rotate-180" : ""} />
             </button>
             {expanded && <>
               {samples.length > 0 && <SpeedGraph samples={samples} />}
-              {complete ? <div className="flex gap-2 text-xs text-teal-700 mt-3"><CheckCircle2 />Transfer complete</div> :
+              {complete ? <div className="flex gap-2 text-xs text-accent mt-3"><CheckCircle2 />Transfer complete</div> :
                 <Segments job={job} change={page => run("segmentPage", { page })} />}
             </>}
           </div>
         </section>
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
-          <dt className="flex gap-2 items-center text-slate-500"><Globe /> Source</dt>
+          <dt className="flex gap-2 items-center text-muted"><Globe /> Source</dt>
           <dd className="truncate" title={job.url}>{job.url}</dd>
-          <dt className="flex gap-2 items-center text-slate-500"><Folder /> Save in</dt>
+          <dt className="flex gap-2 items-center text-muted"><Folder /> Save in</dt>
           <dd className="truncate" title={job.directory}>{job.directory}</dd>
         </dl>
-        {error && <p role="alert" className="text-red-700 break-words">{error}</p>}
+        {error && <p role="alert" className="text-error break-words">{error}</p>}
       </div>
-      <footer className="border-t bg-white px-5 py-3">
+      <footer className="border-t bg-surface px-5 py-3">
         {editing && <form className="mb-3 pb-3 border-b" onSubmit={e => {
           e.preventDefault();
           void run("limit", { kib: Number(new FormData(e.currentTarget).get("kib")) });
         }}>
-          <label className="text-xs text-slate-600" htmlFor="kib">Speed limit for this file · KiB/s · 0 is unlimited</label>
+          <label className="text-xs text-muted" htmlFor="kib">Speed limit for this file · KiB/s · 0 is unlimited</label>
           <div className="flex gap-2 mt-2">
             <input id="kib" name="kib" className="flex-1" type="number" min="0" max="10000000" step="1"
               autoFocus required defaultValue={job.limit} />
@@ -165,8 +165,8 @@ function DownloadWindow() {
             <Button onClick={() => run("open")}><ExternalLink />Open file</Button>
           </>}
           {canCancel(job) && <>
-            <Button className="mr-auto px-2 text-slate-600" variant="ghost" title="Speed limit for this download"
-              aria-expanded={editing} onClick={() => edit(!editing)}><Gauge /><span className="text-left"><span className="block text-xs text-slate-500">Speed limit</span>{limit}</span></Button>
+            <Button className="mr-auto px-2 text-muted" variant="ghost" title="Speed limit for this download"
+              aria-expanded={editing} onClick={() => edit(!editing)}><Gauge /><span className="text-left"><span className="block text-xs text-muted">Speed limit</span>{limit}</span></Button>
             <Button variant="outline" disabled={pending} onClick={() => confirm(true)}>Cancel</Button>
           </>}
           {canPause(job) && <Button disabled={pending} onClick={() => run("pause")}><Pause />Pause</Button>}

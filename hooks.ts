@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { action, capture, subscribe, subscribeProgress } from "./api";
+import { useShowDialog } from "./appearance";
+import type { Completion } from "./types";
 import type { DownloadChoice, DownloadOffer, FileDetails, Model, Progress } from "./types";
 
 export function useHistory(tab: number, query: string, warn: (error: string) => void) {
@@ -60,6 +62,29 @@ export function useHistory(tab: number, query: string, warn: (error: string) => 
 }
 
 export type Sample = { time: number; speed: number };
+
+export function useCompletion() {
+  const [file, setFile] = useState<Completion>();
+  const [error, warn] = useState("");
+  const [pending, setPending] = useState(false);
+  const show = useShowDialog();
+  useEffect(() => {
+    let live = true;
+    action<Completion>("completion").then(data => {
+      if (live) setFile(data);
+    }).catch(e => { if (live) warn(String(e)); });
+    return () => { live = false; };
+  }, []);
+  async function run(op: "close" | "open" | "folder" | "showDialog", enabled?: boolean) {
+    if (pending) return;
+    setPending(true);
+    warn("");
+    try { await action(op, enabled); }
+    catch (e) { warn(String(e)); }
+    finally { setPending(false); }
+  }
+  return { file, show, pending, error, run };
+}
 
 export function useConfirmation() {
   const [offer, setOffer] = useState<DownloadOffer>();

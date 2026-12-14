@@ -4,7 +4,11 @@ use network::{get, Permit, Transient};
 use reqwest::{header::*, Response};
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path};
-use tokio::{io::{AsyncSeekExt, AsyncWriteExt}, task::JoinSet, time::Instant};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    task::JoinSet,
+    time::Instant,
+};
 
 #[derive(Debug)]
 pub(super) struct Stopped;
@@ -55,28 +59,43 @@ pub(super) fn strong(r: &Response) -> Option<&str> {
     let value = r.headers().get(ETAG)?.to_str().ok()?;
     let body = value.strip_prefix('"')?.strip_suffix('"')?;
     (r.headers().get_all(ETAG).iter().count() == 1
-        && body.bytes().all(|b| b == 33 || (35..=126).contains(&b))).then_some(value)
+        && body.bytes().all(|b| b == 33 || (35..=126).contains(&b)))
+    .then_some(value)
 }
 
 pub(super) fn check(r: &Response, start: u64, end: u64, size: u64) -> bool {
     let expected = format!("bytes {start}-{}/{size}", end - 1);
-    r.status() == 206 && end <= size && start < end
+    r.status() == 206
+        && end <= size
+        && start < end
         && r.headers().get_all(CONTENT_RANGE).iter().count() == 1
         && r.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()) == Some(&expected)
         && r.content_length().is_none_or(|n| n == end - start)
 }
 
 fn space(path: &Path, needed: u64) -> R<()> {
-    let folder = path.parent().ok_or_else(|| anyhow::anyhow!("Missing destination"))?;
+    let folder = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing destination"))?;
     let free = fs2::available_space(folder)
         .map_err(|_| anyhow::anyhow!("Cannot check available storage on this destination"))?;
-    ensure!(free >= needed, "Insufficient disk space. Need {needed} bytes, {free} available");
+    ensure!(
+        free >= needed,
+        "Insufficient disk space. Need {needed} bytes, {free} available"
+    );
     Ok(())
 }
 
 fn active(db: &Connection, id: i64) -> R<bool> {
-    Ok(db.query_row("SELECT state='Downloading' FROM jobs WHERE id=?", [id], |row| row.get(0))?)
+    Ok(db.query_row(
+        "SELECT state='Downloading' FROM jobs WHERE id=?",
+        [id],
+        |row| row.get(0),
+    )?)
 }
+
+// Bound the in-memory plan per transfer, including restored checkpoints.
+const MAX_SEGMENTS: usize = 65_536;
 
 fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Vec<Segment>> {
     let mut parts = vec![];
@@ -95,6 +114,10 @@ fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Ve
                 hasher: None,
             })
         })? {
+            ensure!(
+                parts.len() < MAX_SEGMENTS,
+                "Too many saved download segments"
+            );
             parts.push(row?);
         }
     }
@@ -107,8 +130,14 @@ fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Ve
     j.done = 0;
     if !consistent {
         parts.clear();
+        space(path, j.size)?;
         let mut start = 0;
         while start < j.size {
+            ensure!(
+                parts.len() < MAX_SEGMENTS,
+                "File requires too many download segments"
+            );
+            ensure!(!w.cancel.is_cancelled(), Stopped);
             let left = j.size - start;
             let end = start + segment(left).min(left.div_ceil(width as u64).max(1 << 20));
             parts.push(Segment {
@@ -150,9 +179,9 @@ fn plan(w: &Worker, j: &mut Job, path: &Path, width: usize, reuse: bool) -> R<Ve
                 part.prefix_digest = None;
             }
         }
+        // A pre-sized partial may contain sparse holes. Credit only verified ranges.
+        space(path, j.size.saturating_sub(j.done))?;
     }
-    // A pre-sized partial may contain sparse holes. Credit only verified ranges.
-    space(path, j.size.saturating_sub(j.done))?;
     {
         let mut db = w.db.lock().unwrap();
         let tx = db.transaction()?;
@@ -407,13 +436,19 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
     }
     if j.digest.is_empty() {
         if j.done > 0 && !path.try_exists()? && folder == w.folder && folder.ends_with("Hyper") {
-            let old = w.folder.with_file_name("Brook").join(format!(".brook-{}.part", j.id));
+            let old = w
+                .folder
+                .with_file_name("Brook")
+                .join(format!(".brook-{}.part", j.id));
             if old.try_exists()? {
                 publish::move_new(&old, &path)?;
             }
         }
         if path.try_exists()? {
-            ensure!(std::fs::symlink_metadata(&path)?.is_file(), "Invalid partial file");
+            ensure!(
+                std::fs::symlink_metadata(&path)?.is_file(),
+                "Invalid partial file"
+            );
             // Earlier versions could leave the destination linked to the partial
             // after a crash. Never write through that alias.
             let dest = j.destination(&w.folder)?;
@@ -434,21 +469,35 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
                 res = get(&w, &j.url, probe.then_some((0, 0)), "") => res?,
             };
             if !j.custom_name && r.status().is_success() {
-                if let Some(name) = r.headers().get(CONTENT_DISPOSITION)
+                if let Some(name) = r
+                    .headers()
+                    .get(CONTENT_DISPOSITION)
                     .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-                    .and_then(management::disposition) {
+                    .and_then(management::disposition)
+                {
                     j.name = name;
                 }
             }
-            let total = r.headers().get(CONTENT_RANGE).and_then(|h| h.to_str().ok())
-                .and_then(|h| h.rsplit('/').next()?.parse::<u64>().ok()).unwrap_or(0);
+            let total = r
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|h| h.rsplit('/').next()?.parse::<u64>().ok())
+                .unwrap_or(0);
             if let Some(expected) = j.expected.as_deref() {
-                ensure!(strong(&r) == Some(expected) && r.url().as_str() == reqwest::Url::parse(&j.url)?.as_str()
-                    && ((probe && check(&r,0,1,j.size)) || (r.status()==200 && r.content_length()==Some(j.size))),
-                    "The browser resource changed. Refresh the link before retrying.");
+                ensure!(
+                    strong(&r) == Some(expected)
+                        && r.url().as_str() == reqwest::Url::parse(&j.url)?.as_str()
+                        && ((probe && check(&r, 0, 1, j.size))
+                            || (r.status() == 200 && r.content_length() == Some(j.size))),
+                    "The browser resource changed. Refresh the link before retrying."
+                );
             }
             if probe && check(&r, 0, 1, total) && strong(&r).is_some() {
-                ensure!(total <= i64::MAX as u64, "File exceeds supported offset range");
+                ensure!(
+                    total <= i64::MAX as u64,
+                    "File exceeds supported offset range"
+                );
                 let tag = strong(&r).unwrap().to_owned();
                 let resource = r.url().to_string();
                 let mut received = 0;
@@ -457,7 +506,7 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
                         _ = w.cancel.cancelled() => bail!(Stopped),
                         data = r.chunk() => data.map_err(reqwest::Error::without_url)?,
                     };
-                    let Some(chunk) = chunk else {break};
+                    let Some(chunk) = chunk else { break };
                     received += chunk.len();
                     ensure!(received <= 1, "Oversized range probe");
                 }
@@ -478,12 +527,19 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
                 if probe && (r.status() != 200 || r.headers().contains_key(CONTENT_RANGE)) {
                     continue;
                 }
-                ensure!(r.status() == 200 && !r.headers().contains_key(CONTENT_RANGE),
-                    "Expected a full response");
+                ensure!(
+                    r.status() == 200 && !r.headers().contains_key(CONTENT_RANGE),
+                    "Expected a full response"
+                );
                 let length = r.content_length();
-                ensure!(length.is_some() || r.version() >= reqwest::Version::HTTP_2
-                    || r.headers().get(TRANSFER_ENCODING).is_some_and(|v| v == "chunked"),
-                    "Cannot validate a close-delimited response");
+                ensure!(
+                    length.is_some()
+                        || r.version() >= reqwest::Version::HTTP_2
+                        || r.headers()
+                            .get(TRANSFER_ENCODING)
+                            .is_some_and(|v| v == "chunked"),
+                    "Cannot validate a close-delimited response"
+                );
                 j.tag.clear();
                 j.resource.clear();
                 j.done = 0;
@@ -499,7 +555,9 @@ pub async fn transfer(w: Arc<Worker>, mut j: Job, width: usize) -> R<()> {
                     tx.commit()?;
                 }
                 File::create(&path)?;
-                if let Some(n) = length { space(&path,n)?; }
+                if let Some(n) = length {
+                    space(&path, n)?;
+                }
                 w.bytes.store(0, Relaxed);
                 let (n, hash) = stream(&w, &w.cancel, r, permit, &path, length, None).await?;
                 j.done = n;
@@ -521,6 +579,24 @@ mod tests {
         assert_eq!(network::retry_seconds("120"), 120);
         assert_eq!(network::retry_seconds("bad"), 0);
         assert!(network::retry_seconds("Fri, 01 Jan 2100 00:00:00 GMT") > 0);
+    }
+
+    #[test]
+    fn oversized_plan_is_rejected_before_allocation() -> R<()> {
+        let dir = tempfile::tempdir()?;
+        let s = App::new(database(":memory:".into())?, dir.path().into(), 0, None)?;
+        let mut j = Job {
+            size: i64::MAX as u64,
+            ..Default::default()
+        };
+        let w = s.start(&j, reqwest::Client::new());
+        let result = plan(&w, &mut j, &dir.path().join("part"), 8, false);
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Insufficient disk space"));
+        Ok(())
     }
 
     #[test]

@@ -14,8 +14,10 @@ impl std::fmt::Display for Transient {
 impl std::error::Error for Transient {}
 
 pub fn retryable(e: &anyhow::Error) -> bool {
-    e.is::<Transient>() || e.downcast_ref::<reqwest::Error>()
-        .is_some_and(|e| e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.is_request())
+    e.is::<Transient>()
+        || e.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.is_request()
+        })
 }
 
 struct Budget {
@@ -62,13 +64,23 @@ impl Permit {
 }
 
 async fn acquire(w: &Worker, url: &Url) -> Permit {
-    let origin = w.origins.lock().unwrap().entry(url.origin().ascii_serialization())
-        .or_insert_with(|| Arc::new(Origin {
-            budget: Mutex::new(Budget {
-                count: 0, capacity: 32, until: Instant::now(), successes: 0,
-            }),
-            wake: Notify::new(),
-        })).clone();
+    let origin = w
+        .origins
+        .lock()
+        .unwrap()
+        .entry(url.origin().ascii_serialization())
+        .or_insert_with(|| {
+            Arc::new(Origin {
+                budget: Mutex::new(Budget {
+                    count: 0,
+                    capacity: 32,
+                    until: Instant::now(),
+                    successes: 0,
+                }),
+                wake: Notify::new(),
+            })
+        })
+        .clone();
     loop {
         let changed = origin.wake.notified();
         let until = {
@@ -89,21 +101,23 @@ async fn acquire(w: &Worker, url: &Url) -> Permit {
     }
 }
 
-// One clock for all ranges of this transfer. Wait before taking the global
-// bandwidth slot, so a slow file never holds up unrelated downloads.
 pub struct Limiter {
     kib: AtomicU64,
     clock: tokio::sync::Mutex<(u64, Instant)>,
     changed: Notify,
 }
 
-impl Default for Limiter {
-    fn default() -> Self {
-        Self { kib: 0.into(), clock: tokio::sync::Mutex::new((0, Instant::now())), changed: Notify::new() }
-    }
-}
-
 impl Limiter {
+    pub fn new(kib: u64) -> Self {
+        Self {
+            kib: kib.into(),
+            clock: tokio::sync::Mutex::new((kib, Instant::now())),
+            changed: Notify::new(),
+        }
+    }
+    pub fn get(&self) -> u64 {
+        self.kib.load(Relaxed)
+    }
     pub fn set(&self, kib: u64) {
         if self.kib.swap(kib, Relaxed) != kib {
             self.changed.notify_waiters();
@@ -137,48 +151,59 @@ impl Limiter {
     }
 }
 
-// The stream cancels this entire wait before accepting the next chunk.
+// A slow file must not hold the shared bandwidth slot.
 pub async fn pace(w: &Worker, len: usize) {
     w.limit.wait(len).await;
-    let rate = w.rate.load(Relaxed);
-    if rate > 0 {
-        let mut clock = w.clock.lock().await;
-        let next = (*clock).max(Instant::now());
-        tokio::time::sleep_until(next).await;
-        *clock = next + Duration::from_secs_f64(len as f64 / (rate as f64 * 1024.0));
-    }
+    w.rate.wait(len).await;
 }
 
 pub fn retry_seconds(value: &str) -> u64 {
     value.parse::<u32>().map(u64::from).unwrap_or_else(|_| {
-        httpdate::parse_http_date(value).ok()
+        httpdate::parse_http_date(value)
+            .ok()
             .and_then(|date| date.duration_since(SystemTime::now()).ok())
-            .map(|delay| delay.as_secs() + 1).unwrap_or(0)
+            .map(|delay| delay.as_secs() + 1)
+            .unwrap_or(0)
     })
 }
 
-pub async fn get(w: &Worker, raw: &str, range: Option<(u64,u64)>, tag: &str)
-    -> R<(Response, Permit)>
-{
+pub async fn get(
+    w: &Worker,
+    raw: &str,
+    range: Option<(u64, u64)>,
+    tag: &str,
+) -> R<(Response, Permit)> {
     let mut url = Url::parse(raw)?;
     let mut include_meta = url == Url::parse(&w.url)?;
     for _ in 0..=10 {
         ensure!(valid(url.as_str()), "Invalid redirect");
         let permit = acquire(w, &url).await;
-        let mut req = w.client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
+        let mut req = w
+            .client
+            .get(url.clone())
+            .header(ACCEPT_ENCODING, "identity");
         if include_meta {
-            let meta=&w.metadata;
-            if !meta.referer.is_empty() {req=req.header(REFERER,&meta.referer);}
-            if !meta.accept.is_empty() {req=req.header(ACCEPT,&meta.accept);}
-            if !meta.language.is_empty() {req=req.header(ACCEPT_LANGUAGE,&meta.language);}
+            let meta = &w.metadata;
+            if !meta.referer.is_empty() {
+                req = req.header(REFERER, &meta.referer);
+            }
+            if !meta.accept.is_empty() {
+                req = req.header(ACCEPT, &meta.accept);
+            }
+            if !meta.language.is_empty() {
+                req = req.header(ACCEPT_LANGUAGE, &meta.language);
+            }
             if !meta.cookie.is_empty() {
-                ensure!(meta.authorized && meta.expires>now(), "Download authorization expired. Refresh the link.");
-                let mut secret=HeaderValue::from_str(&meta.cookie)?;
+                ensure!(
+                    meta.authorized && meta.expires > now(),
+                    "Download authorization expired. Refresh the link."
+                );
+                let mut secret = HeaderValue::from_str(&meta.cookie)?;
                 secret.set_sensitive(true);
-                req=req.header(COOKIE,secret);
+                req = req.header(COOKIE, secret);
             }
         }
-        if let Some((start,end)) = range {
+        if let Some((start, end)) = range {
             req = req.header(RANGE, format!("bytes={start}-{end}"));
             if !tag.is_empty() {
                 req = req.header(IF_RANGE, tag);
@@ -186,17 +211,30 @@ pub async fn get(w: &Worker, raw: &str, range: Option<(u64,u64)>, tag: &str)
         }
         let r = req.send().await.map_err(reqwest::Error::without_url)?;
         let status = r.status().as_u16();
-        let delay = r.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok())
-            .map(retry_seconds).unwrap_or_default();
+        let delay = r
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(retry_seconds)
+            .unwrap_or_default();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let next = url.join(r.headers().get(LOCATION)
-                .ok_or_else(|| anyhow::anyhow!("Missing redirect location"))?.to_str()?)?;
-            ensure!(url.scheme() != "https" || next.scheme() == "https", "Insecure redirect");
+            let next = url.join(
+                r.headers()
+                    .get(LOCATION)
+                    .ok_or_else(|| anyhow::anyhow!("Missing redirect location"))?
+                    .to_str()?,
+            )?;
+            ensure!(
+                url.scheme() != "https" || next.scheme() == "https",
+                "Insecure redirect"
+            );
             include_meta = false;
             url = next;
             drop(r);
             drop(permit);
-            if delay > 0 { tokio::time::sleep(Duration::from_secs(delay)).await; }
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
             continue;
         }
         if matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504) {
@@ -207,8 +245,12 @@ pub async fn get(w: &Worker, raw: &str, range: Option<(u64,u64)>, tag: &str)
         if !matches!(status, 200 | 206) && !(range.is_some() && matches!(status, 400 | 416 | 501)) {
             bail!("HTTP {status}");
         }
-        ensure!(r.headers().get(CONTENT_ENCODING).is_none_or(|v| v == "identity"),
-            "Unexpected content encoding");
+        ensure!(
+            r.headers()
+                .get(CONTENT_ENCODING)
+                .is_none_or(|v| v == "identity"),
+            "Unexpected content encoding"
+        );
         return Ok((r, permit));
     }
     bail!("Too many redirects")

@@ -26,6 +26,8 @@ export type Progress = Job & {
   count: number;
 };
 export type Options = {
+  theme: "light" | "dark" | "system";
+  notifications: { dialog: boolean; completed: boolean; failed: boolean };
   confirmation_timeout: number;
   categories: Record<string, string>;
   progress: ProgressSettings;
@@ -37,6 +39,10 @@ export type Options = {
   backoff: number;
   connect: number;
   read: number;
+};
+export type Completion = Pick<Job, "name" | "directory" | "size"> & {
+  seconds: number | null;
+  available: boolean;
 };
 export type Model = {
   nativeStatus?: string;

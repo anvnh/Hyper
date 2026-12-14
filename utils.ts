@@ -54,6 +54,9 @@ export const restartNotice = (j: Job) =>
     : "This download can’t resume. Restart from the beginning.";
 export const canCancel = (j: Job) =>
   !busy(j) && !["Complete", "Deleted", "Cancelled"].includes(j.status);
+export function needsConfirmation(op: string, jobs: Job[]): op is "cancel" | "remove" | "delete" {
+  return op === "delete" || op === "cancel" || (op === "remove" && jobs.some(canCancel));
+}
 export function explain(status: string) {
   const message = status.replace(/^Failed · /, "");
   const detail: Record<string, string> = {

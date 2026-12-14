@@ -21,6 +21,10 @@ Paste an HTTP(S) link. Choose a queue and optional start time. Expand File name 
 
 A restart rechecks saved segments before reuse. Failed publication can be retried after fixing permissions or freeing space. If neither staged nor final file survives, retry needs a fresh download. A destination must support no-replace publication and, on Windows, the internet safety label. A failed integrity check is never a successful download. Keep the profile and its encryption key together when backing up. Exit through the tray before copying the entire profile, including any SQLite sidecar files. The legacy .brook directory is intentional.
 
+Cancelling a download or removing unfinished downloads from history asks for confirmation before discarding partial files. Removing history keeps completed files. Deleting a completed file requires a matching saved SHA-256 checksum. For older entries without a checksum, inspect the file and delete it manually if appropriate.
+
+Hyper limits each segmented download to 65,536 segments to bound memory use. This also applies when reopening saved segments. If a plan exceeds that limit, the download fails and Hyper keeps its partial file.
+
 ## Progress windows
 
 Hyper opens a native progress window when the scheduler starts or resumes a download. Close the window to keep downloading in the background. Double-click the transfer or choose **Show progress** from its menu to reopen it. Reopening focuses the existing window if it is already open. **Settings → Progress windows** controls automatic opening, always on top, closing after completion, and remembering each window’s size and position. Automatic opening and remembering bounds are enabled by default.
@@ -28,6 +32,14 @@ Hyper opens a native progress window when the scheduler starts or resumes a down
 The source shows only the site origin. Expand **Transfer details** for the recent speed graph, active HTTP requests and individual segments. Hover over a segment to see its byte counts. While downloading, received bytes include data still being buffered. During **Pausing**, Hyper flushes each range to disk and saves its byte count and SHA-256 hash. **Paused** means all workers have stopped. Both windows show the saved total. On resume, Hyper checks the effective URL, size, strong ETag and saved hashes before requesting each range’s remaining bytes. If the server cannot support safe resume, both windows explain that you must restart from the beginning.
 
 The gauge controls the limit for this file in KiB/s across all its connections. Zero clears this limit. The global speed limit still applies. **Cancel** asks for confirmation before discarding the partial file. Completed downloads offer **Open file** and **Open folder**.
+
+## Completion and appearance
+
+After Hyper verifies the SHA-256 digest and publishes the file, **Download complete** shows the final name, size and folder. Duration covers a single continuous transfer through publication and is omitted when saved work was reused. Use **Open file** or **Open folder** to open the destination. Closing either window leaves the history entry intact. The progress window’s auto-close option works independently. Up to three completion windows appear at once, with additional downloads waiting for a window to close.
+
+**Settings → Notifications** controls completion dialogs, completion notifications and failure notifications separately. By default Hyper shows a dialog for success and sends a desktop notification for failure. **Don’t show this dialog again** disables future dialogs and clears waiting dialogs. Desktop notifications use Windows notifications or the Linux desktop’s freedesktop notification service. When supported, **View download** opens progress while Hyper is running. The operating system controls notification delivery and presentation.
+
+Choose **System**, **Light** or **Dark** in **Settings → Appearance**. Saving updates all Hyper windows. System follows the desktop appearance reported by the webview.
 
 ## Browser integration
 
@@ -41,7 +53,7 @@ After interruption check the browser and Hyper's Review entries before restartin
 
 ## Verification
 
-Run the debug binary with `--test-confirmation-windows` to exercise two simultaneous Tauri windows in a temporary profile. The test closes one offer, submits the other through the embedded page, checks the loopback download and progress window, and exits with a success or failure code.
+Run the debug binary with `--test-confirmation-windows` to exercise simultaneous Tauri windows in a temporary profile. The test closes one offer, submits the other through the embedded page, checks the loopback download, progress and completion windows, switches themes across open windows and verifies the completion opt-out. It also backs out of bulk removal and confirms cancellation of two scheduled downloads.
 
 Run `npm run test:browser` for simulated extension APIs, then `cargo fmt --check`, `cargo check`, `cargo clippy`, `cargo test` and `cargo build --release`. Run the debug binary with `--screenshot check.png` for isolated loopback checks, migration tests and a window capture. See BENCHMARK.md for measurement details and limitations.
 

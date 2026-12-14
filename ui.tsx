@@ -5,7 +5,7 @@ import { useHistory } from "./hooks";
 import type { Job, Menu } from "./types";
 import { Directory, Preferences, Confirm, RefreshLink } from "./dialogs";
 import { TransferRow } from "./TransferRow";
-import { speedText, busy, canPause, canResume, canCancel, tabs } from "./utils";
+import { speedText, busy, canPause, canResume, canCancel, needsConfirmation, tabs } from "./utils";
 import {
   Download,
   Inbox,
@@ -37,7 +37,7 @@ function App() {
     [directory, setDirectory] = useState("");
   const [selected, mark] = useState<number[]>([]),
     [menu, popup] = useState<Menu | null>(null);
-  const [confirm, ask] = useState<Job | null>(null),
+  const [confirm, ask] = useState<{ op: "delete" | "cancel" | "remove"; jobs: Job[] } | null>(null),
     [notice, tell] = useState("");
   useEffect(() => {
     if (!menu) return;
@@ -92,7 +92,7 @@ function App() {
       ids.includes(id) ? ids.filter((v) => v !== id) : [...ids, id],
     );
   }, []);
-  const act = React.useCallback(async (op: string, list: Job[]) => {
+  const act = React.useCallback(async (op: string, list: Job[], confirmed = false) => {
     popup(null);
     if (!list.length) return;
     const one = list[0];
@@ -101,8 +101,12 @@ function App() {
       return;
     }
     if(op==="refresh"){warn("");editLink(one);return}
+    if (!confirmed && needsConfirmation(op, list)) {
+      ask({ op, jobs: list });
+      return;
+    }
     if (op === "delete") {
-      ask(one);
+      await call("delete", { id: one.id, confirmed });
       return;
     }
     const arg = ["folder", "open", "copy", "retry"].includes(op)
@@ -130,8 +134,8 @@ function App() {
           key={op}
           onClick={() => act(op, valid)}
           className={
-            "rounded-md px-3 py-2 text-left hover:bg-slate-100 " +
-            (destructive ? "text-red-700" : "text-slate-700")
+            "rounded-md px-3 py-2 text-left hover:bg-hover " +
+            (destructive ? "text-error" : "text-primary")
           }
         >
           {title}
@@ -179,10 +183,10 @@ function App() {
       {refresh&&<RefreshLink job={refresh} error={error} save={arg=>call("refresh",arg)} close={()=>{editLink(null);warn("")}}/>}
       {confirm && (
         <Confirm
-          job={confirm}
+          {...confirm}
           close={() => ask(null)}
           accept={async () => {
-            await call("delete", { id: confirm.id, confirmed: true });
+            await act(confirm.op, confirm.jobs, true);
             ask(null);
           }}
         />
@@ -195,9 +199,9 @@ function App() {
             left: Math.max(6, Math.min(menu.x, window.innerWidth - 250)),
             top: Math.max(6, Math.min(menu.y, window.innerHeight - 370)),
           }}
-          className="fixed z-50 w-60 flex flex-col p-2 bg-white border rounded-xl shadow-xl"
+          className="fixed z-50 w-60 flex flex-col p-2 bg-elevated border rounded-xl shadow-xl"
         >
-          <span className="px-3 py-2 truncate text-xs font-semibold text-slate-500">
+          <span className="px-3 py-2 truncate text-xs font-semibold text-muted">
             {groupMenu ? chosen.length + " selected" : focus.name}
           </span>
           {actions(groupMenu ? chosen : [focus])}
@@ -206,7 +210,7 @@ function App() {
       {notice && (
         <div
           role="status"
-          className="fixed bottom-6 right-6 bg-slate-800 text-white px-4 py-3 rounded-lg z-40"
+          className="fixed bottom-6 right-6 bg-notice text-on-notice px-4 py-3 rounded-lg z-40"
         >
           {notice}
         </div>
@@ -224,10 +228,11 @@ function App() {
           save={(options) => call("settings", options)}
         />
       )}
-      <aside className="w-52 shrink-0 bg-white border-r flex flex-col p-4">
+      <aside className="w-52 shrink-0 bg-sidebar border-r flex flex-col p-4">
         <div className="flex items-center gap-3 text-2xl font-bold tracking-tight px-2 my-4">
           <img
             src={hyperIcon}
+            className="brand-icon rounded-xl"
             width="40"
             height="40"
             alt=""
@@ -258,7 +263,7 @@ function App() {
               }}
               className={
                 "justify-start px-3 gap-3 mb-1 " +
-                (i === tab ? "bg-teal-50 text-teal-800" : "text-slate-600")
+                (i === tab ? "bg-selected text-accent" : "text-muted")
               }
             >
               <Icon />
@@ -315,7 +320,7 @@ function App() {
             <Clipboard />
             Clipboard
             <input
-              className="ml-auto accent-teal-700"
+              className="ml-auto accent-accent"
               type="checkbox"
               checked={clip}
               onChange={(e) => monitor(e.target.checked)}
@@ -340,7 +345,7 @@ function App() {
       <main className="flex-1 min-w-0 p-7">
         <div className="flex items-center justify-between mb-6">
           <h1 className="font-semibold text-2xl tracking-tight">{tabs[tab]}</h1>
-          <span className="flex gap-2 items-center text-teal-700 font-semibold">
+          <span className="flex gap-2 items-center text-accent font-semibold">
             <Download />
             {speedText(
               Object.values(data.speeds).reduce((sum, n) => sum + n, 0),
@@ -348,7 +353,7 @@ function App() {
           </span>
         </div>
         <form
-          className="bg-white rounded-xl border shadow-sm p-4 mb-7"
+          className="bg-surface rounded-xl border shadow-sm p-4 mb-7"
           onSubmit={async (e) => {
             e.preventDefault();
             warn("");
@@ -386,7 +391,7 @@ function App() {
               {at ? "Schedule" : "Add download"}
             </Button>
           </div>
-          <div className="mt-3 flex flex-wrap gap-2 items-center text-slate-500 text-xs">
+          <div className="mt-3 flex flex-wrap gap-2 items-center text-muted text-xs">
             <ListFilter />
             Queue
             <input
@@ -405,12 +410,12 @@ function App() {
             />
             {!at && "Now"}
           </div>
-          <div className="mt-3 text-xs text-slate-600">
+          <div className="mt-3 text-xs text-muted">
             <button
               type="button"
               aria-expanded={expanded}
               onClick={() => expand(!expanded)}
-              className="flex items-center gap-1 font-medium text-teal-700"
+              className="flex items-center gap-1 font-medium text-accent"
             >
               <ChevronDown className={expanded ? "rotate-180" : ""} />
               File name and destination
@@ -438,7 +443,7 @@ function App() {
               </div>
             )}
           </div>
-          {error && <p className="text-red-700 mt-3">{error}</p>}
+          {error && <p className="text-error mt-3">{error}</p>}
         </form>
         <div className="flex items-center justify-between mb-3">
           <h2 className="font-semibold text-base">Transfers · {data.total}</h2>
@@ -458,19 +463,19 @@ function App() {
           </label>
         </div>
         {chosen.length > 0 && (
-          <div className="flex flex-wrap items-center px-3 py-1 mb-2 bg-teal-50 rounded-lg text-xs">
-            <b className="mr-auto text-teal-800">{chosen.length} selected</b>
+          <div className="flex flex-wrap items-center px-3 py-1 mb-2 bg-selected rounded-lg text-xs">
+            <b className="mr-auto text-accent">{chosen.length} selected</b>
             {actions(chosen, true)}
             <button title="Clear selection" onClick={() => mark([])}>
               <X />
             </button>
           </div>
         )}
-        <section className="bg-white border rounded-xl overflow-hidden">
-          <div className="flex px-5 py-3 border-b bg-slate-50 text-xs font-semibold text-slate-500">
+        <section className="bg-surface border rounded-xl overflow-hidden">
+          <div className="flex px-5 py-3 border-b bg-app text-xs font-semibold text-muted">
             <input
               aria-label="Select all visible downloads"
-              className="mr-3 accent-teal-700"
+              className="mr-3 accent-accent"
               type="checkbox"
               checked={all}
               disabled={!rows.length}
@@ -482,7 +487,7 @@ function App() {
           </div>
           {!rows.length && (
             <div className="flex flex-col items-center justify-center h-60 gap-2">
-              <span className="rounded-full p-4 bg-teal-50 text-teal-700 mb-2">
+              <span className="rounded-full p-4 bg-selected text-accent mb-2">
                 <ArrowDownToLine className="h-8 w-8" />
               </span>
               <b>

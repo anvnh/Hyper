@@ -4,17 +4,20 @@ const PAGE: usize = 50;
 #[derive(Default)]
 pub(super) struct Cache {
     rows: HashMap<i64, (i64, Value)>,
-    labels: HashMap<i64, (i64, String, String)>,
+    labels: std::collections::BTreeMap<i64, (i64, String, String)>,
 }
 
 impl Cache {
     // Keep searchable text only in process memory. The full row cache stays small.
-    fn label(&mut self, db: &Connection, s: &App, id: i64, rev: i64) -> R<&(i64, String, String)> {
+    fn label(&mut self, db: &Connection, id: i64, rev: i64) -> R<&(i64, String, String)> {
         if self.labels.get(&id).map(|v| v.0) != Some(rev) {
-            let row = self.get(db, s, id, rev)?;
-            let queue = row["queue"].as_str().unwrap_or_default().to_owned();
-            let label = format!("{} {queue}", row["name"].as_str().unwrap_or_default()).to_lowercase();
-            if self.labels.len() >= 8192 { self.labels.clear(); }
+            let job = read(db, id)?;
+            let queue = job.queue;
+            let label = format!("{} {queue}", job.name).to_lowercase();
+            // Evict the oldest id so a full sequential scan keeps recent labels warm.
+            if self.labels.len() >= 65_536 && !self.labels.contains_key(&id) {
+                self.labels.pop_first();
+            }
             self.labels.insert(id, (rev, label, queue));
         }
         Ok(&self.labels[&id])
@@ -23,18 +26,22 @@ impl Cache {
     fn get(&mut self, db: &Connection, s: &App, id: i64, rev: i64) -> R<&Value> {
         if self.rows.get(&id).map(|v| v.0) != Some(rev) {
             let j = read(db, id)?;
-            if self.rows.len() >= 512 { self.rows.clear(); }
-            let row = display(s,&j);
+            if self.rows.len() >= 512 {
+                self.rows.clear();
+            }
+            let row = display(s, &j);
             self.rows.insert(id, (rev, row));
         }
         Ok(&self.rows[&id].1)
     }
 }
 
-pub(super) fn display(s:&App, j:&Job) -> Value {
+pub(super) fn display(s: &App, j: &Job) -> Value {
     let site = reqwest::Url::parse(&j.url)
-        .map(|u| u.origin().ascii_serialization()).unwrap_or_default();
-    let resumable = if !j.digest.is_empty() || matches!(j.status.as_str(), "Cancelled" | "Deleted") {
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    let resumable = if !j.digest.is_empty() || matches!(j.status.as_str(), "Cancelled" | "Deleted")
+    {
         None
     } else if j.restart_required {
         Some(false)
@@ -79,41 +86,51 @@ pub(super) fn page(s: &Shared, arg: Value) -> R<Value> {
         let tx = db.unchecked_transaction()?;
         folder = management::default_folder(&tx)?.unwrap_or_else(|| s.folder.clone());
         categories = category::folders(&tx)?;
-        let mut q = tx.prepare_cached("SELECT state,due>?1,count(*) FROM jobs GROUP BY state,due>?1")?;
+        let mut q =
+            tx.prepare_cached("SELECT state,due>?1,count(*) FROM jobs GROUP BY state,due>?1")?;
         let mut rows = q.query([time])?;
         while let Some(row) = rows.next()? {
             let n: usize = row.get(2)?;
             counts[0] += n;
-            counts[category(&row.get::<_,String>(0)?,row.get::<_,u64>(1)?,0)] += n;
+            counts[category(&row.get::<_, String>(0)?, row.get::<_, u64>(1)?, 0)] += n;
         }
         let mut q = tx.prepare_cached("SELECT id,rev FROM jobs WHERE state NOT IN ('Complete','Deleted','Cancelled','Cancelling','Removing','Finalizing')")?;
         let mut rows = q.query([])?;
         while let Some(row) = rows.next()? {
-            queues.insert(cache.label(&tx,s,row.get(0)?,row.get(1)?)?.2.clone());
+            queues.insert(cache.label(&tx, row.get(0)?, row.get(1)?)?.2.clone());
         }
-        let filter = ["1","state IN ('Downloading','Pausing','Finalizing')","state='Queued' AND due>?1",
-            "state IN ('Paused','Held')","state='Complete'","state='Failed'","state='Queued' AND due<=?1"][tab];
+        let filter = [
+            "1",
+            "state IN ('Downloading','Pausing','Finalizing')",
+            "state='Queued' AND due>?1",
+            "state IN ('Paused','Held')",
+            "state='Complete'",
+            "state='Failed'",
+            "state='Queued' AND due<=?1",
+        ][tab];
         let sql = format!("SELECT id,rev FROM jobs WHERE ?1 IS NOT NULL AND {filter} ORDER BY id");
         if query.is_empty() {
             total = counts[tab];
-            page = page.min(total.saturating_sub(1)/PAGE);
+            page = page.min(total.saturating_sub(1) / PAGE);
             let mut q = tx.prepare_cached(&format!("{sql} LIMIT ?2 OFFSET ?3"))?;
-            let mut rows = q.query([time, PAGE as u64, (page*PAGE) as u64])?;
+            let mut rows = q.query([time, PAGE as u64, (page * PAGE) as u64])?;
             while let Some(row) = rows.next()? {
-                list.push(cache.get(&tx,s,row.get(0)?,row.get(1)?)?.clone());
+                list.push(cache.get(&tx, s, row.get(0)?, row.get(1)?)?.clone());
             }
         } else {
             let mut q = tx.prepare_cached(&sql)?;
             let mut rows = q.query([time])?;
             let mut hits = vec![];
             while let Some(row) = rows.next()? {
-                let (id,rev) = (row.get(0)?,row.get(1)?);
-                if cache.label(&tx,s,id,rev)?.1.contains(&query) { hits.push((id,rev)); }
+                let (id, rev) = (row.get(0)?, row.get(1)?);
+                if cache.label(&tx, id, rev)?.1.contains(&query) {
+                    hits.push((id, rev));
+                }
             }
             total = hits.len();
-            page = page.min(total.saturating_sub(1)/PAGE);
-            for (id,rev) in hits.into_iter().skip(page*PAGE).take(PAGE) {
-                list.push(cache.get(&tx,s,id,rev)?.clone());
+            page = page.min(total.saturating_sub(1) / PAGE);
+            for (id, rev) in hits.into_iter().skip(page * PAGE).take(PAGE) {
+                list.push(cache.get(&tx, s, id, rev)?.clone());
             }
         }
     }
@@ -130,7 +147,7 @@ pub(super) fn page(s: &Shared, arg: Value) -> R<Value> {
         "page":page,"pages":total.div_ceil(PAGE),"total":total,"counts":counts,"queues":queues,
         "nativeStatus": s.native_status.lock().unwrap().clone(),
         "settings": settings,
-        "speeds": telemetry["speeds"], "jobs": list, "rate": s.rate.load(Relaxed),
+        "speeds": telemetry["speeds"], "jobs": list, "rate": s.rate.get(),
         "shot": s.shot.is_some(), "folder": folder
     }))
 }
@@ -157,13 +174,17 @@ pub(super) struct Watch {
 impl Watch {
     pub fn notify(&mut self, s: &Shared) -> R<()> {
         let channel = s.events.lock().unwrap().clone();
-        if channel.is_none() && !s.windows.subscribed() { return Ok(()) }
+        if channel.is_none() && !s.windows.subscribed() {
+            return Ok(());
+        }
         let time = now();
         let (epoch,due) = s.db.lock().unwrap().query_row(
             "SELECT epoch,(SELECT min(due) FROM jobs WHERE state='Queued' AND due>?) FROM changes_ui",
             [time], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<u64>>(1)?)))?;
-        s.windows.notify(s,epoch != self.epoch);
-        let Some(channel) = channel else { return Ok(()) };
+        s.windows.notify(s, epoch != self.epoch);
+        let Some(channel) = channel else {
+            return Ok(());
+        };
         if epoch != self.epoch || self.due != due {
             channel.send(json!({"refresh":true}))?;
             self.epoch = epoch;

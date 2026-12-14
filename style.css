@@ -1,11 +1,105 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-body{font:14px 'Segoe UI',system-ui;color:#192d35;background:#f7f9fa}
-input,select{border:1px solid #dbe3e5;padding:9px 12px;border-radius:8px;min-width:0;background:white}
-input:focus,select:focus{outline:2px solid #67daca}
+:root {
+  color-scheme: light;
+  --app: #f7f9fa;
+  --sidebar: #fff;
+  --surface: #fff;
+  --elevated: #fff;
+  --primary: #192d35;
+  --muted: #516672;
+  --border: #dbe3e5;
+  --accent: #0e7069;
+  --action: #0f766e;
+  --action-hover: #115e59;
+  --on-action: #fff;
+  --hover: #edf3f5;
+  --selected: #def7f3;
+  --input: #fff;
+  --input-border: #9eafb7;
+  --success: #167448;
+  --success-soft: #e2f7ed;
+  --warning: #914608;
+  --warning-soft: #fff4dc;
+  --error: #b42330;
+  --error-soft: #fff0f0;
+  --danger: #b42330;
+  --danger-hover: #941e29;
+  --track: #e2eaef;
+  --inactive: #8a9fa9;
+  --progress: #0c877d;
+  --verified: #11675f;
+  --received: #259c92;
+  --graph-line: #0d887d;
+  --graph-area: #14b8a6;
+  --graph-grid: #d6e2e6;
+  --focus: #0b786f;
+  --scroll-thumb: #98aab3;
+  --notice: #203542;
+  --on-notice: #fff;
+  --scrim: rgb(14 28 43 / 35%);
+  --shadow: 0 1px 3px rgb(13 44 52 / 7%);
+  --shadow-elevated: 0 12px 36px rgb(13 44 52 / 18%);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --app: #111920;
+  --sidebar: #162129;
+  --surface: #1b2831;
+  --elevated: #21313c;
+  --primary: #ecf4f6;
+  --muted: #b2c3ce;
+  --border: #364954;
+  --accent: #65e2d2;
+  --action: #56d6c6;
+  --action-hover: #84e6d9;
+  --on-action: #0d2427;
+  --hover: #2b3e49;
+  --selected: #164440;
+  --input: #111e27;
+  --input-border: #617984;
+  --success: #7ae1ac;
+  --success-soft: #173e32;
+  --warning: #ffca77;
+  --warning-soft: #44351f;
+  --error: #ff9f9f;
+  --error-soft: #492931;
+  --danger: #ff9f9f;
+  --danger-hover: #ffc1c1;
+  --track: #394b57;
+  --inactive: #8da4b1;
+  --progress: #53d4c5;
+  --verified: #81eddb;
+  --received: #35b6ab;
+  --graph-line: #5eead4;
+  --graph-area: #2dd4bf;
+  --graph-grid: #425662;
+  --focus: #7ceee0;
+  --scroll-thumb: #617984;
+  --notice: #d4f6f2;
+  --on-notice: #10282b;
+  --scrim: rgb(0 6 12 / 63%);
+  --shadow: 0 2px 5px rgb(0 0 0 / 18%);
+  --shadow-elevated: 0 12px 36px rgb(0 0 0 / 42%);
+}
+
+/* Keep the native window background visible until the initial IPC snapshot. */
+:root:not([data-theme]) body { visibility: hidden; background: transparent }
+:root[data-theme="dark"] .brand-icon { background: var(--accent) }
+body { font: 14px 'Segoe UI', system-ui; color: var(--primary); background: var(--app) }
+dialog { color: var(--primary); background: var(--elevated) }
+dialog::backdrop { background: var(--scrim) }
+input, select, option { color: var(--primary); background: var(--input); accent-color: var(--accent) }
+input, select { border: 1px solid var(--input-border); padding: 9px 12px; border-radius: 8px; min-width: 0 }
+input::placeholder, small { color: var(--muted) }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+* { scrollbar-color: var(--scroll-thumb) transparent }
+::-webkit-scrollbar { width: 10px; height: 10px }
+::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 8px }
 svg{width:18px;height:18px;flex-shrink:0}
-small{color:#61757d;font-size:12px}
+small{font-size:12px}
 button{transition:background .15s}
 .transfer-window{height:100vh;display:flex;flex-direction:column;overflow:hidden}
 .transfer-window>div{min-height:0;overflow:auto;overflow-wrap:anywhere}

@@ -3,23 +3,41 @@ use tokio::task::JoinSet;
 
 // The database lock serializes claims with pause and queue operations.
 // A registry entry remains until the scheduler has joined its task.
-fn claim(s: &Shared, client: reqwest::Client) -> R<Option<(i64, Arc<Worker>)>> {
+struct Claim {
+    id: i64,
+    worker: Arc<Worker>,
+    started: Option<std::time::Instant>,
+}
+
+fn claim(s: &Shared, client: reqwest::Client) -> R<Option<Claim>> {
     let db = s.db.lock().unwrap();
-    let mut q = db.prepare_cached("SELECT id FROM jobs WHERE state='Queued' AND due<=? ORDER BY id LIMIT 64")?;
-    let ids = q.query_map([now()], |r| r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
+    let mut q = db.prepare_cached(
+        "SELECT id FROM jobs WHERE state='Queued' AND due<=? ORDER BY id LIMIT 64",
+    )?;
+    let ids = q
+        .query_map([now()], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     for id in ids {
-        let mut job = read(&db,id)?;
-        if job.status != "Queued" || job.at > now()
+        let mut job = read(&db, id)?;
+        if job.status != "Queued"
+            || job.at > now()
             || s.active.lock().unwrap().contains_key(&job.id)
         {
             continue;
         }
-        let limit = progress::limit(&db,id)?;
+        let limit = progress::limit(&db, id)?;
         job.status = "Downloading".into();
         save(&db, &job)?;
         let worker = s.start(&job, client);
         worker.limit.set(limit);
-        return Ok(Some((job.id, worker)));
+        // A recovered checkpoint or pending publication has no reliable start time.
+        let started = (job.done == 0 && job.digest.is_empty() && job.resource.is_empty())
+            .then(std::time::Instant::now);
+        return Ok(Some(Claim {
+            id: job.id,
+            worker,
+            started,
+        }));
     }
     Ok(None)
 }
@@ -55,10 +73,19 @@ pub(super) async fn run(s: Shared) {
         let (cfg, client) = s.config.lock().unwrap().clone();
         while tasks.len() < cfg.concurrent {
             match claim(&s, client.clone()) {
-                Ok(Some((id, worker))) => {
-                    let task = tasks.spawn(download(worker, id, cfg));
+                Ok(Some(Claim {
+                    id,
+                    worker,
+                    started,
+                })) => {
+                    let task = tasks.spawn(async move {
+                        let result = download(worker, id, cfg).await;
+                        (result, started.map(|t| t.elapsed()))
+                    });
                     ids.insert(task.id(), id);
-                    if cfg.progress.show { windows::started(&s, id); }
+                    if cfg.progress.show {
+                        windows::started(&s, id);
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -72,13 +99,15 @@ pub(super) async fn run(s: Shared) {
         }
         tokio::select! {
             result = tasks.join_next_with_id(), if !tasks.is_empty() => {
-                let (task, outcome) = match result.unwrap() {
+                let (task, (outcome, elapsed)) = match result.unwrap() {
                     Ok(pair) => pair,
-                    Err(e) => (e.id(), Err(e.into())),
+                    Err(e) => (e.id(), (Err(e.into()), None)),
                 };
                 if let Some(id) = ids.remove(&task) {
-                    if let Err(e) = management::joined(&s, id, outcome) {
-                        eprintln!("Job cleanup failed for {id}: {e}");
+                    match management::joined(&s, id, outcome) {
+                        Ok(Some(event)) => completion::dispatch(&s, event, elapsed),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("Job cleanup failed for {id}: {e}"),
                     }
                 }
             }

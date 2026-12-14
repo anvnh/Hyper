@@ -17,7 +17,8 @@ async fn serve(mut socket: TcpStream, gate: Arc<AtomicU64>, seen: Arc<AtomicU64>
         request.push(socket.read_u8().await?);
     }
     let request = String::from_utf8(request)?.to_ascii_lowercase();
-    let (a, b) = request.lines()
+    let (a, b) = request
+        .lines()
         .find_map(|line| line.strip_prefix("range: bytes="))
         .and_then(|range| range.split_once('-'))
         .ok_or_else(|| anyhow::anyhow!("missing byte range"))?;
@@ -43,8 +44,12 @@ async fn serve(mut socket: TcpStream, gate: Arc<AtomicU64>, seen: Arc<AtomicU64>
 fn open(root: &std::path::Path) -> R<Shared> {
     let db = database(root.join("test.sqlite"))?;
     recover(&db)?;
-    let state=App::new(db,root.join("Hyper"),0,None)?;
-    state.config.lock().unwrap().1=reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(30)).build()?;
+    let state = App::new(db, root.join("Hyper"), 0, None)?;
+    state.config.lock().unwrap().1 = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
     Ok(state)
 }
 
@@ -79,21 +84,31 @@ async fn scenario() -> R<String> {
     let worker = tokio::spawn(run(state.clone()));
     let first = wait_for(&state, |j| j.done == BLOCK && seen.load(Relaxed) == 255).await?;
     sleep(Duration::from_millis(460)).await;
-    let w=state.active.lock().unwrap()[&first.id].upgrade().unwrap();
+    let w = state.active.lock().unwrap()[&first.id].upgrade().unwrap();
     ensure!(w.meter.speed() > 0.0);
     ensure!(w.meter.written.load(Relaxed) == BLOCK);
     drop(w);
     ensure!(!new.join(&first.name).exists());
     state.update(first.id, "Paused")?;
-    wait_for(&state, |j| j.status == "Paused" && state.active.lock().unwrap().is_empty()).await?;
+    wait_for(&state, |j| {
+        j.status == "Paused" && state.active.lock().unwrap().is_empty()
+    })
+    .await?;
     seen.store(0, Relaxed);
     gate.store(2 * BLOCK, Relaxed);
     state.update(first.id, "Queued")?;
     wait_for(&state, |j| j.done == 2 * BLOCK).await?;
-    ensure!(seen.load(Relaxed) & 3 == 2, "resume re-requested saved data");
+    ensure!(
+        seen.load(Relaxed) & 3 == 2,
+        "resume re-requested saved data"
+    );
     worker.abort();
     let _ = worker.await;
-    state.db.lock().unwrap().execute("UPDATE prefs SET rate=512", [])?;
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE prefs SET rate=512", [])?;
     drop(state);
     // Recreate the legacy on-disk layout before reopening the same database.
     sleep(Duration::from_millis(50)).await;
@@ -102,7 +117,11 @@ async fn scenario() -> R<String> {
     seen.store(0, Relaxed);
     gate.store(SIZE, Relaxed);
     let restored = open(folder.path())?;
-    let rate: i64 = restored.db.lock().unwrap().query_row("SELECT rate FROM prefs", [], |row| row.get(0))?;
+    let rate: i64 = restored
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT rate FROM prefs", [], |row| row.get(0))?;
     ensure!(rate == 512);
     let restarted = tokio::spawn(run(restored.clone()));
     let last = wait_for(&restored, |j| j.status == "Complete").await?;
@@ -122,7 +141,7 @@ async fn scenario() -> R<String> {
 
 pub async fn exercise() -> R<String> {
     use anyhow::Context;
-    async fn stage<T>(name: &'static str, test: impl std::future::Future<Output=R<T>>) -> R<T> {
+    async fn stage<T>(name: &'static str, test: impl std::future::Future<Output = R<T>>) -> R<T> {
         test.await.context(name)
     }
     timeout(Duration::from_secs(28),async {
@@ -147,114 +166,158 @@ async fn segmented_restart() {
     exercise().await.unwrap();
 }
 
-
-async fn receive(listener:&TcpListener) -> R<(TcpStream,String)> {
-    let (mut socket,_)=listener.accept().await?;
-    let mut request=Vec::new();
+async fn receive(listener: &TcpListener) -> R<(TcpStream, String)> {
+    let (mut socket, _) = listener.accept().await?;
+    let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
-        ensure!(request.len()<8192);
+        ensure!(request.len() < 8192);
         request.push(socket.read_u8().await?);
     }
-    Ok((socket,String::from_utf8(request)?.to_ascii_lowercase()))
+    Ok((socket, String::from_utf8(request)?.to_ascii_lowercase()))
 }
 
 async fn policy_check() -> R<String> {
-    let folder=tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"),"/target"))?;
-    let root=folder.path();
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let root = folder.path();
     std::fs::create_dir(root.join("Hyper"))?;
-    let state=open(root)?;
-    let cfg=state.config.lock().unwrap().0;
-    ensure!((cfg.connections,cfg.maximum,cfg.concurrent,cfg.retries,cfg.connect,cfg.read)==(8,32,3,5,15,30));
-    ensure!((0..cfg.retries).map(|i|cfg.delay(i)).collect::<Vec<_>>()==[1,2,4,8,16]);
-    ensure!(Settings{maximum:33,..cfg}.validate().is_err());
-    let custom=Settings{connections:32,read:1,..cfg};
+    let state = open(root)?;
+    let cfg = state.config.lock().unwrap().0;
+    ensure!(
+        (
+            cfg.connections,
+            cfg.maximum,
+            cfg.concurrent,
+            cfg.retries,
+            cfg.connect,
+            cfg.read
+        ) == (8, 32, 3, 5, 15, 30)
+    );
+    ensure!((0..cfg.retries).map(|i| cfg.delay(i)).collect::<Vec<_>>() == [1, 2, 4, 8, 16]);
+    ensure!(Settings { maximum: 33, ..cfg }.validate().is_err());
+    let custom = Settings {
+        connections: 32,
+        read: 1,
+        ..cfg
+    };
     custom.save(&state.db.lock().unwrap())?;
-    ensure!(Settings::load(&state.db.lock().unwrap())?==custom);
+    ensure!(Settings::load(&state.db.lock().unwrap())? == custom);
     cfg.save(&state.db.lock().unwrap())?;
-    let listener=TcpListener::bind("127.0.0.1:0").await?;
-    let url=format!("http://{}",listener.local_addr()?);
-    for name in ["a","b","c","bad"] {
-        enqueue(&mut state.db.lock().unwrap(),&format!("{url}/{name}"),0,"Main",false)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    for name in ["a", "b", "c", "bad"] {
+        enqueue(
+            &mut state.db.lock().unwrap(),
+            &format!("{url}/{name}"),
+            0,
+            "Main",
+            false,
+        )?;
     }
-    let worker=tokio::spawn(run(state.clone()));
-    let mut held=vec![];
+    let worker = tokio::spawn(run(state.clone()));
+    let mut held = vec![];
     for _ in 0..3 {
-        let (socket,request)=receive(&listener).await?;
+        let (socket, request) = receive(&listener).await?;
         ensure!(request.contains("range: bytes=0-0") && !request.starts_with("get /bad "));
         held.push(socket);
     }
-    ensure!(timeout(Duration::from_millis(120),listener.accept()).await.is_err());
-    const FULL:&[u8]=b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
-    for mut socket in held {socket.write_all(FULL).await?;}
-    let (mut socket,req)=receive(&listener).await?;
+    ensure!(timeout(Duration::from_millis(120), listener.accept())
+        .await
+        .is_err());
+    const FULL: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    for mut socket in held {
+        socket.write_all(FULL).await?;
+    }
+    let (mut socket, req) = receive(&listener).await?;
     ensure!(req.starts_with("get /bad ") && req.contains("range:"));
     socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/5\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
-    let (mut socket,req)=receive(&listener).await?;
+    let (mut socket, req) = receive(&listener).await?;
     ensure!(!req.contains("range:"));
     socket.write_all(FULL).await?;
     loop {
-        let list=jobs(&state.db.lock().unwrap())?;
-        if list.iter().all(|j| j.status=="Complete") {
-            for j in list {ensure!(std::fs::read(state.folder.join(j.name))?==b"hello");}
+        let list = jobs(&state.db.lock().unwrap())?;
+        if list.iter().all(|j| j.status == "Complete") {
+            for j in list {
+                ensure!(std::fs::read(state.folder.join(j.name))? == b"hello");
+            }
             break;
         }
         sleep(Duration::from_millis(20)).await;
     }
-    enqueue(&mut state.db.lock().unwrap(),&format!("{url}/busy"),0,"Main",false)?;
-    let (mut socket,_)=receive(&listener).await?;
-    let start=tokio::time::Instant::now();
+    enqueue(
+        &mut state.db.lock().unwrap(),
+        &format!("{url}/busy"),
+        0,
+        "Main",
+        false,
+    )?;
+    let (mut socket, _) = receive(&listener).await?;
+    let start = tokio::time::Instant::now();
     socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-    let (mut socket,req)=receive(&listener).await?;
-    ensure!(start.elapsed()>=Duration::from_secs(2) && req.contains("bytes=0-0"));
+    let (mut socket, req) = receive(&listener).await?;
+    ensure!(start.elapsed() >= Duration::from_secs(2) && req.contains("bytes=0-0"));
     socket.write_all(b"HTTP/1.1 206 Partial Content\r\nETag: \"stable\"\r\nContent-Range: bytes 0-0/8388608\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
-    let mut pending=Vec::new();
+    let mut pending = Vec::new();
     for _ in 0..4 {
-        let (socket,req)=receive(&listener).await?;
+        let (socket, req) = receive(&listener).await?;
         ensure!(req.contains("range: bytes="));
         pending.push(socket);
     }
-    ensure!(timeout(Duration::from_millis(150),listener.accept()).await.is_err());
+    ensure!(timeout(Duration::from_millis(150), listener.accept())
+        .await
+        .is_err());
     worker.abort();
-    let _=worker.await;
+    let _ = worker.await;
     Ok("settings persisted, delays 1/2/4/8/16, three concurrent jobs, 200 and invalid 206 fallback, 429 delayed retry at least 2s and reduced to four connections".into())
 }
 
-
 async fn limit_check() -> R<String> {
-    let folder=tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"),"/target"))?;
-    let root=folder.path();
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let root = folder.path();
     std::fs::create_dir(root.join("Hyper"))?;
-    let listener=TcpListener::bind("127.0.0.1:0").await?;
-    let url=format!("http://{}/limit",listener.local_addr()?);
-    let cfg=Settings{connections:32,read:1,retries:2,..Settings::default()};
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/limit", listener.local_addr()?);
+    let cfg = Settings {
+        connections: 32,
+        read: 1,
+        retries: 2,
+        ..Settings::default()
+    };
     {
-        let db=database(root.join("test.sqlite"))?;
+        let db = database(root.join("test.sqlite"))?;
         cfg.save(&db)?;
     }
-    let state=App::new(database(root.join("test.sqlite"))?,root.join("Hyper"),0,None)?;
-    enqueue(&mut state.db.lock().unwrap(),&url,0,"Main",false)?;
-    let worker=tokio::spawn(run(state.clone()));
-    let (mut probe,_)=receive(&listener).await?;
+    let state = App::new(
+        database(root.join("test.sqlite"))?,
+        root.join("Hyper"),
+        0,
+        None,
+    )?;
+    enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
+    let worker = tokio::spawn(run(state.clone()));
+    let (mut probe, _) = receive(&listener).await?;
     probe.write_all(b"HTTP/1.1 206 Partial Content\r\nETag: \"stable\"\r\nContent-Range: bytes 0-0/67108864\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").await?;
-    let mut sockets=vec![];
+    let mut sockets = vec![];
     for _ in 0..32 {
-        let (socket,request)=receive(&listener).await?;
+        let (socket, request) = receive(&listener).await?;
         ensure!(request.contains("range: bytes="));
         sockets.push(socket);
     }
-    ensure!(timeout(Duration::from_millis(100),listener.accept()).await.is_err());
-    let (mut first,req)=timeout(Duration::from_secs(4),receive(&listener)).await??;
+    ensure!(timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_err());
+    let (mut first, req) = timeout(Duration::from_secs(4), receive(&listener)).await??;
     ensure!(req.contains("bytes=0-0"));
-    let start=tokio::time::Instant::now();
-    const BUSY:&[u8]=b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let start = tokio::time::Instant::now();
+    const BUSY: &[u8] =
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     first.write_all(BUSY).await?;
-    let (mut second,_)=receive(&listener).await?;
-    ensure!(start.elapsed()>=Duration::from_secs(2));
+    let (mut second, _) = receive(&listener).await?;
+    ensure!(start.elapsed() >= Duration::from_secs(2));
     second.write_all(BUSY).await?;
-    let failed=wait_for(&state,|j|j.status.starts_with("Failed")).await?;
+    let failed = wait_for(&state, |j| j.status.starts_with("Failed")).await?;
     ensure!(!state.folder.join(failed.name).exists());
     worker.abort();
-    let _=worker.await;
+    let _ = worker.await;
     Ok("32 simultaneous ranges, configured 1s stalled read timeout, retry budget of two exhausted with no published file".into())
 }
 
@@ -269,7 +332,7 @@ async fn integrity_check() -> R<String> {
     std::fs::create_dir(root.join("Hyper"))?;
     let state = open(root)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/sample",listener.local_addr()?);
+    let url = format!("http://{}/sample", listener.local_addr()?);
     enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
     let existing = state.folder.join("sample");
     std::fs::write(&existing, b"keep me")?;
@@ -296,26 +359,42 @@ async fn integrity_check() -> R<String> {
     ensure!(!req.contains("range:"));
     full.write_all(FULL).await?;
     loop {
-        if read(&state.db.lock().unwrap(),2)?.status == "Complete" {break;}
+        if read(&state.db.lock().unwrap(), 2)?.status == "Complete" {
+            break;
+        }
         sleep(Duration::from_millis(20)).await;
     }
     ensure!(digest(&std::fs::read(state.folder.join("sample (2)"))?) == digest(b"hello"));
     enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
     let (mut socket, _) = receive(&listener).await?;
-    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+    socket
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await?;
     loop {
-        if read(&state.db.lock().unwrap(),3)?.status.starts_with("Failed") {break;}
+        if read(&state.db.lock().unwrap(), 3)?
+            .status
+            .starts_with("Failed")
+        {
+            break;
+        }
         sleep(Duration::from_millis(20)).await;
     }
     ensure!(!state.folder.join("sample (3)").exists());
     state.config.lock().unwrap().0.retries = 0;
     enqueue(&mut state.db.lock().unwrap(), &url, 0, "Main", false)?;
     let (mut truncated, _) = receive(&listener).await?;
-    truncated.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort").await?;
+    truncated
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort")
+        .await?;
     truncated.shutdown().await?;
     drop(truncated);
     loop {
-        if read(&state.db.lock().unwrap(), 4)?.status.starts_with("Failed") {break;}
+        if read(&state.db.lock().unwrap(), 4)?
+            .status
+            .starts_with("Failed")
+        {
+            break;
+        }
         sleep(Duration::from_millis(20)).await;
     }
     ensure!(!state.folder.join("sample (3)").exists());
@@ -357,20 +436,25 @@ async fn checkpoint_check() -> R<String> {
     for _ in 0..2 {
         held.push(receive(&listener).await?);
     }
-    ensure!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    ensure!(timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_err());
     for _ in 0..20 {
         state.update(1, "Paused")?;
         state.update(1, "Queued")?;
     }
     state.update(1, "Paused")?;
-    wait_for(&state, |j| j.status == "Paused" && state.active.lock().unwrap().is_empty()).await?;
+    wait_for(&state, |j| {
+        j.status == "Paused" && state.active.lock().unwrap().is_empty()
+    })
+    .await?;
     drop(held);
     task.abort();
     let _ = task.await;
     // Discard requests already queued by cancelled attempts before reopening.
     while let Ok(Ok(_)) = timeout(Duration::from_millis(50), listener.accept()).await {}
     // Simulate a crash after the last two segments committed, then damage the middle one.
-    let mut job = read(&state.db.lock().unwrap(),1)?;
+    let mut job = read(&state.db.lock().unwrap(), 1)?;
     job.status = "Downloading".into();
     job.done = 2 * BLOCK;
     let mut bytes = vec![0; 3 * BLOCK as usize];
@@ -378,11 +462,15 @@ async fn checkpoint_check() -> R<String> {
     std::fs::write(job.partial(&state.folder), &bytes)?;
     {
         let db = state.db.lock().unwrap();
-        save(&db,&job)?;
+        save(&db, &job)?;
         for n in 1..=2u64 {
             let hash = digest(&vec![n as u8 + 1; BLOCK as usize]);
-            ensure!(db.execute("UPDATE segments SET digest=? WHERE job=1 AND start=?",
-                rusqlite::params![hash, n*BLOCK])? == 1);
+            ensure!(
+                db.execute(
+                    "UPDATE segments SET digest=? WHERE job=1 AND start=?",
+                    rusqlite::params![hash, n * BLOCK]
+                )? == 1
+            );
         }
     }
     drop(state);
@@ -393,13 +481,23 @@ async fn checkpoint_check() -> R<String> {
     let mut offsets = vec![];
     for _ in 0..2 {
         let (mut socket, req) = receive(&listener).await?;
-        let start: u64 = req.split("range: bytes=").nth(1).unwrap().split('-').next().unwrap().parse()?;
-        ensure!(start == 0 || start == BLOCK, "valid out-of-order segment downloaded again");
+        let start: u64 = req
+            .split("range: bytes=")
+            .nth(1)
+            .unwrap()
+            .split('-')
+            .next()
+            .unwrap()
+            .parse()?;
+        ensure!(
+            start == 0 || start == BLOCK,
+            "valid out-of-order segment downloaded again"
+        );
         offsets.push(start);
         let end = start + BLOCK - 1;
         let header = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/3145728\r\nETag: \"v\"\r\nContent-Length: {BLOCK}\r\nConnection: close\r\n\r\n");
         socket.write_all(header.as_bytes()).await?;
-        let block = vec![(start/BLOCK + 1) as u8; BLOCK as usize];
+        let block = vec![(start / BLOCK + 1) as u8; BLOCK as usize];
         socket.write_all(&block).await?;
         bytes[start as usize..=end as usize].copy_from_slice(&block);
     }
@@ -411,19 +509,26 @@ async fn checkpoint_check() -> R<String> {
     Ok("20 rapid pause/resumes, origin ceiling, out-of-order reuse and damaged segment repair with SHA-256 passed".into())
 }
 
-
 // This helper runs only in a separate debug executable, with a fresh SQLite
 // database and a loopback fixture. It deliberately skips all Rust destructors.
 #[cfg(debug_assertions)]
 pub fn crash_child(args: &[String]) -> R<()> {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").canonicalize()?;
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .canonicalize()?;
     let root = PathBuf::from(&args[2]).canonicalize()?;
     ensure!(root.parent() == Some(base.as_path()));
-    ensure!(root.file_name().unwrap().to_string_lossy().starts_with("hyper-crash-"));
+    ensure!(root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("hyper-crash-"));
     let port = args[3].parse::<u16>()?;
     std::fs::create_dir(root.join("Hyper"))?;
     std::fs::File::create_new(root.join("test.sqlite"))?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(async {
         let app = open(&root)?;
         let url = format!("http://127.0.0.1:{port}/interrupted.bin");
@@ -436,7 +541,8 @@ pub fn crash_child(args: &[String]) -> R<()> {
 
 #[cfg(all(debug_assertions, not(test)))]
 async fn process_restart() -> R<&'static str> {
-    let folder = tempfile::Builder::new().prefix("hyper-crash-")
+    let folder = tempfile::Builder::new()
+        .prefix("hyper-crash-")
         .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -453,8 +559,12 @@ async fn process_restart() -> R<&'static str> {
         .arg(folder.path())
         .arg(port.to_string())
         .kill_on_drop(true)
-        .status().await?;
-    ensure!(status.code() == Some(73), "Child did not reach its checkpoint: {status}");
+        .status()
+        .await?;
+    ensure!(
+        status.code() == Some(73),
+        "Child did not reach its checkpoint: {status}"
+    );
     let state = open(folder.path())?;
     ensure!(read(&state.db.lock().unwrap(), 1)?.done == BLOCK);
     gate.store(SIZE, Relaxed);
@@ -475,7 +585,11 @@ async fn benchmark() -> R<Vec<u128>> {
     let addr = listener.local_addr()?;
     let server = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
-            tokio::spawn(serve(socket, Arc::new(AtomicU64::new(SIZE)), Arc::new(AtomicU64::new(0))));
+            tokio::spawn(serve(
+                socket,
+                Arc::new(AtomicU64::new(SIZE)),
+                Arc::new(AtomicU64::new(0)),
+            ));
         }
     });
     let expected: Vec<_> = (1..=8u8).flat_map(|n| vec![n; BLOCK as usize]).collect();
@@ -484,7 +598,13 @@ async fn benchmark() -> R<Vec<u128>> {
     for id in 1..=5 {
         let mut job = {
             let mut db = state.db.lock().unwrap();
-            enqueue(&mut db, &format!("http://{addr}/bench{id}"), 0, "Main", false)?;
+            enqueue(
+                &mut db,
+                &format!("http://{addr}/bench{id}"),
+                0,
+                "Main",
+                false,
+            )?;
             read(&db, id)?
         };
         job.status = "Downloading".into();
@@ -502,20 +622,22 @@ async fn benchmark() -> R<Vec<u128>> {
     Ok(times)
 }
 
-
 async fn status(s: &Shared, id: i64, prefix: &str) -> R<Job> {
     timeout(Duration::from_secs(4), async {
         loop {
             let job = read(&s.db.lock().unwrap(), id)?;
-            if job.status.starts_with(prefix) { return Ok(job); }
+            if job.status.starts_with(prefix) {
+                return Ok(job);
+            }
             sleep(Duration::from_millis(15)).await;
         }
-    }).await?
+    })
+    .await?
 }
 
 async fn management_check() -> R<&'static str> {
-    use management::External;
     use ipc::handle;
+    use management::External;
     let tmp = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
     let root = tmp.path();
     let state = open(root)?;
@@ -530,17 +652,28 @@ async fn management_check() -> R<&'static str> {
     let link = format!("http://{address}/%E2%9C%93.txt");
     let add = json!({"url":link});
     handle(&state, "add", add.clone())?;
-    ensure!(read(&state.db.lock().unwrap(),1)?.name == "✓.txt");
+    ensure!(read(&state.db.lock().unwrap(), 1)?.name == "✓.txt");
     ensure!(handle(&state, "add", json!({"url":link,"name":"../other"})).is_err());
-    ensure!(management::disposition("attachment; filename=\"résumé; 1.pdf\"").as_deref() == Some("résumé; 1.pdf"));
+    ensure!(
+        management::disposition("attachment; filename=\"résumé; 1.pdf\"").as_deref()
+            == Some("résumé; 1.pdf")
+    );
     ensure!(management::disposition("attachment; filename*=UTF-8''..%2Fescape").is_none());
     let user_name = "รายงาน ✓.txt";
-    handle(&state, "add", json!({"url":link,"name":user_name,"directory":custom}))?;
-    let ids = json!([1,2]);
+    handle(
+        &state,
+        "add",
+        json!({"url":link,"name":user_name,"directory":custom}),
+    )?;
+    let ids = json!([1, 2]);
     handle(&state, "pause", ids.clone())?;
-    ensure!(jobs(&state.db.lock().unwrap())?.iter().all(|j| j.status=="Paused"));
+    ensure!(jobs(&state.db.lock().unwrap())?
+        .iter()
+        .all(|j| j.status == "Paused"));
     handle(&state, "resume", ids)?;
-    ensure!(jobs(&state.db.lock().unwrap())?.iter().all(|j| j.status=="Queued"));
+    ensure!(jobs(&state.db.lock().unwrap())?
+        .iter()
+        .all(|j| j.status == "Queued"));
     let old = default.join("文書.txt");
     std::fs::write(&old, b"original")?;
     let runner = tokio::spawn(run(state.clone()));
@@ -558,185 +691,255 @@ async fn management_check() -> R<&'static str> {
     ensure!(std::fs::read(&first_path)? == b"hello" && std::fs::read(&second_path)? == b"hello");
     // Assert the exact OS requests without launching external apps or changing the clipboard.
     ensure!(management::external(&state, 1, "open")? == External::Open(first_path.clone()));
+    let moved = default.join("moved.txt");
+    std::fs::rename(&first_path, &moved)?;
+    ensure!(management::external(&state, 1, "open").is_err());
+    ensure!(management::external(&state, 1, "folder")? == External::Open(default.clone()));
+    std::fs::rename(&moved, &first_path)?;
     ensure!(management::external(&state, 2, "folder")? == External::Open(custom.clone()));
     ensure!(management::external(&state, 1, "copy")? == External::Copy(link.clone()));
     ensure!(handle(&state, "delete", json!({"id":1,"confirmed":false})).is_err());
     ensure!(first_path.exists());
     handle(&state, "delete", json!({"id":1,"confirmed":true}))?;
-    ensure!(!first_path.exists() && management::external(&state,1,"open").is_err());
-    handle(&state, "remove", json!([1,2]))?;
+    ensure!(!first_path.exists() && management::external(&state, 1, "open").is_err());
+    handle(&state, "remove", json!([1, 2]))?;
     ensure!(jobs(&state.db.lock().unwrap())?.is_empty() && second_path.exists());
 
     handle(&state, "add", add.clone())?;
     let (mut failed, _) = receive(&listener).await?;
-    failed.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-    status(&state,3,"Failed").await?;
-    handle(&state,"retry",json!(3))?;
+    failed
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await?;
+    status(&state, 3, "Failed").await?;
+    handle(&state, "retry", json!(3))?;
     let (mut retry, _) = receive(&listener).await?;
     retry.write_all(OK).await?;
-    status(&state,3,"Complete").await?;
+    status(&state, 3, "Complete").await?;
 
-    handle(&state,"add",add.clone())?;
+    handle(&state, "add", add.clone())?;
     let (mut slow, _) = receive(&listener).await?;
-    slow.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").await?;
+    slow.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n")
+        .await?;
     slow.write_all(&vec![7; 300_000]).await?;
-    let active = status(&state,4,"Downloading").await?;
+    let active = status(&state, 4, "Downloading").await?;
     let part = active.partial(&state.folder);
     while !part.exists() || part.metadata()?.len() == 0 {
         sleep(Duration::from_millis(15)).await;
     }
-    handle(&state,"add",json!({"url":link,"at":now()+500}))?;
-    handle(&state,"cancel",json!([4,5]))?;
-    status(&state,4,"Cancelled").await?;
-    status(&state,5,"Cancelled").await?;
+    handle(&state, "add", json!({"url":link,"at":now()+500}))?;
+    handle(&state, "cancel", json!([4, 5]))?;
+    status(&state, 4, "Cancelled").await?;
+    status(&state, 5, "Cancelled").await?;
     ensure!(!part.exists());
-    let count:i64 = state.db.lock().unwrap().query_row(
-        "SELECT count(*) FROM segments WHERE job=4", [], |r|r.get(0)
+    let count: i64 = state.db.lock().unwrap().query_row(
+        "SELECT count(*) FROM segments WHERE job=4",
+        [],
+        |r| r.get(0),
     )?;
     ensure!(count == 0);
-    handle(&state,"remove",json!([4,5]))?;
+    handle(&state, "remove", json!([4, 5]))?;
     ensure!(jobs(&state.db.lock().unwrap())?.len() == 1);
     runner.abort();
     let _ = runner.await;
     Ok("Unicode names, overrides, folder persistence, collisions, delete confirmation, retry, bulk pause/resume/cancel/remove and partial cleanup passed; open/folder/copy targets checked without OS side effects")
 }
 
-
 #[cfg(not(test))]
 async fn pipe_check() -> R<()> {
     use std::process::Stdio;
     let root = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
-    let ticket="c".repeat(32);
-    for (args,message) in [
-        (vec![registration::chrome_origin()?],json!({"op":"ping"})),
-        (vec!["dev.hyper.json".into(),"brook@local.download".into()],json!({"op":"ping"})),
-        (vec![registration::chrome_origin()?],json!({"op":"prepare","token":ticket,"url":"https://example.invalid/file","name":"file","size":10,"meta":{}})),
-        (vec![registration::chrome_origin()?],json!({"op":"commit","token":ticket,"later":true})),
+    let ticket = "c".repeat(32);
+    for (args, message) in [
+        (vec![registration::chrome_origin()?], json!({"op":"ping"})),
+        (
+            vec!["dev.hyper.json".into(), "brook@local.download".into()],
+            json!({"op":"ping"}),
+        ),
+        (
+            vec![registration::chrome_origin()?],
+            json!({"op":"prepare","token":ticket,"url":"https://example.invalid/file","name":"file","size":10,"meta":{}}),
+        ),
+        (
+            vec![registration::chrome_origin()?],
+            json!({"op":"commit","token":ticket,"later":true}),
+        ),
     ] {
         let mut process = tokio::process::Command::new(std::env::current_exe()?)
             .args(args)
-            .env(if cfg!(windows) {"LOCALAPPDATA"} else {"HOME"},root.path())
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
-        let mut input=process.stdin.take().unwrap();
-        let data=serde_json::to_vec(&message)?;
+            .env(
+                if cfg!(windows) {
+                    "LOCALAPPDATA"
+                } else {
+                    "HOME"
+                },
+                root.path(),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut input = process.stdin.take().unwrap();
+        let data = serde_json::to_vec(&message)?;
         input.write_all(&(data.len() as u32).to_ne_bytes()).await?;
         input.write_all(&data).await?;
         drop(input);
-        let result=timeout(Duration::from_secs(4), process.wait_with_output()).await??;
-        ensure!(result.status.success() && result.stdout.len()>4,"Missing native pipe response");
-        let n=u32::from_ne_bytes(result.stdout[..4].try_into()?) as usize;
-        ensure!(n==result.stdout.len()-4);
-        let response:Value=serde_json::from_slice(&result.stdout[4..])?;
-        ensure!(response["ok"]==true);
-        if message["op"]=="prepare" {
-            ensure!(response["accepted"]==true && response["token"]==ticket);
+        let result = timeout(Duration::from_secs(4), process.wait_with_output()).await??;
+        ensure!(
+            result.status.success() && result.stdout.len() > 4,
+            "Missing native pipe response"
+        );
+        let n = u32::from_ne_bytes(result.stdout[..4].try_into()?) as usize;
+        ensure!(n == result.stdout.len() - 4);
+        let response: Value = serde_json::from_slice(&result.stdout[4..])?;
+        ensure!(response["ok"] == true);
+        if message["op"] == "prepare" {
+            ensure!(response["accepted"] == true && response["token"] == ticket);
         } else {
-            ensure!(response["running"]==false);
+            ensure!(response["running"] == false);
         }
     }
-    let db=database(root.path().join(".brook/history.sqlite"))?;
-    ensure!(jobs(&db)?.len()==1 && read(&db,1)?.status=="Paused");
+    let db = database(root.path().join(".brook/history.sqlite"))?;
+    ensure!(jobs(&db)?.len() == 1 && read(&db, 1)?.status == "Paused");
     Ok(())
 }
 
 async fn browser_check() -> R<&'static str> {
     registration::verify()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let site = format!("http://{}/test?download=1&version=42", listener.local_addr()?);
-    ensure!(bridge::verify("https://example.invalid/test?token=secret",5,"\"v1\"").await.is_err());
-    for (tag, expected) in [("v1",true),("v2",false)] {
+    let site = format!(
+        "http://{}/test?download=1&version=42",
+        listener.local_addr()?
+    );
+    ensure!(
+        bridge::verify("https://example.invalid/test?token=secret", 5, "\"v1\"")
+            .await
+            .is_err()
+    );
+    for (tag, expected) in [("v1", true), ("v2", false)] {
         let url = site.clone();
-        let check = tokio::spawn(async move { bridge::verify(&url,5,"\"v1\"").await });
-        let (mut socket, req) = timeout(Duration::from_secs(6),receive(&listener)).await??;
-        ensure!(req.contains("/test?download=1&version=42") && req.contains("range: bytes=0-0") && req.contains("if-match:"));
+        let check = tokio::spawn(async move { bridge::verify(&url, 5, "\"v1\"").await });
+        let (mut socket, req) = timeout(Duration::from_secs(6), receive(&listener)).await??;
+        ensure!(
+            req.contains("/test?download=1&version=42")
+                && req.contains("range: bytes=0-0")
+                && req.contains("if-match:")
+        );
         socket.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nETag: \"{tag}\"\r\nContent-Length: 1\r\n\r\na").as_bytes()).await?;
         ensure!(check.await?.is_ok() == expected);
     }
     #[cfg(not(test))]
     pipe_check().await?;
-    let folder=tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"),"/target"))?;
-    let root=folder.path();
+    let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
+    let root = folder.path();
     std::fs::create_dir(root.join("Hyper"))?;
-    let state=open(root)?;
-    let ticket="ticket=isolated-test-only";
-    let request=json!({
+    let state = open(root)?;
+    let ticket = "ticket=isolated-test-only";
+    let request = json!({
         "op":"prepare","token":"a".repeat(32),"url":"https://download.invalid/a?signature=private",
         "name":"test.bin","size":5,"meta":{"cookie":ticket,"authorized":true,
           "referer":"https://download.invalid/origin?secret=hidden"}
     });
     {
-        let mut db=state.db.lock().unwrap();
-        let submit=|db:&mut Connection, msg:&Value|bridge::request(db,msg.to_string().as_bytes(),false);
-        ensure!(submit(&mut db,&request)?["accepted"]==true);
-        ensure!(submit(&mut db,&request)?["accepted"]==true);
-        let mut duplicate=request.clone();
-        duplicate["token"]=json!("b".repeat(32));
-        ensure!(submit(&mut db,&duplicate)?["duplicate"]==true && jobs(&db)?.len()==1);
-        for meta in [json!({"authorization":"x"}),json!({"cookie":ticket}),
-                     json!({"language":"abc\r\nX-test: test"}),json!({"referer":"https://other.invalid/"})] {
-            duplicate["meta"]=meta;
-            ensure!(submit(&mut db,&duplicate).is_err());
+        let mut db = state.db.lock().unwrap();
+        let submit = |db: &mut Connection, msg: &Value| {
+            bridge::request(db, msg.to_string().as_bytes(), false)
+        };
+        ensure!(submit(&mut db, &request)?["accepted"] == true);
+        ensure!(submit(&mut db, &request)?["accepted"] == true);
+        let mut duplicate = request.clone();
+        duplicate["token"] = json!("b".repeat(32));
+        ensure!(submit(&mut db, &duplicate)?["duplicate"] == true && jobs(&db)?.len() == 1);
+        for meta in [
+            json!({"authorization":"x"}),
+            json!({"cookie":ticket}),
+            json!({"language":"abc\r\nX-test: test"}),
+            json!({"referer":"https://other.invalid/"}),
+        ] {
+            duplicate["meta"] = meta;
+            ensure!(submit(&mut db, &duplicate).is_err());
         }
-        let row:String=db.query_row("SELECT data FROM jobs WHERE id=1",[],|r|r.get(0))?;
-        ensure!(!row.contains(ticket) && !row.contains("signature") && !row.contains("download.invalid"));
-        let saved=read(&db,1)?;
-        ensure!(saved.status=="Review" && saved.meta.cookie==ticket && !saved.meta.referer.contains('?'));
-        ensure!(bridge::frame(&mut db, &65537u32.to_ne_bytes()[..],Vec::new(),false).is_err());
-        let later=json!({"op":"commit","token":"a".repeat(32),"later":true});
-        submit(&mut db,&later)?;
-        ensure!(read(&db,1)?.status=="Paused");
+        let row: String = db.query_row("SELECT data FROM jobs WHERE id=1", [], |r| r.get(0))?;
+        ensure!(
+            !row.contains(ticket)
+                && !row.contains("signature")
+                && !row.contains("download.invalid")
+        );
+        let saved = read(&db, 1)?;
+        ensure!(
+            saved.status == "Review"
+                && saved.meta.cookie == ticket
+                && !saved.meta.referer.contains('?')
+        );
+        ensure!(bridge::frame(&mut db, &65537u32.to_ne_bytes()[..], Vec::new(), false).is_err());
+        let later = json!({"op":"commit","token":"a".repeat(32),"later":true});
+        submit(&mut db, &later)?;
+        ensure!(read(&db, 1)?.status == "Paused");
     }
-    let view=ipc::handle(&state,"list",Value::Null)?.to_string();
-    ensure!(!view.contains(ticket)&&!view.contains("signature="));
+    let view = ipc::handle(&state, "list", Value::Null)?.to_string();
+    ensure!(!view.contains(ticket) && !view.contains("signature="));
     // A synthetic cookie on a loopback worker tests actual header transport without browser credentials.
-    let first=TcpListener::bind("127.0.0.1:0").await?;
-    let other=TcpListener::bind("127.0.0.1:0").await?;
-    let local=format!("http://{}/authorized",first.local_addr()?);
-    let final_url=format!("http://{}/safe",other.local_addr()?);
-    let mut fake=read(&state.db.lock().unwrap(),1)?;
-    fake.url=local.clone();
-    let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
-    let w=state.start(&fake,client);
-    let transport=tokio::spawn(async move {
-        let (r,_)=network::get(&w,&local,None,"").await?;
-        anyhow::ensure!(r.bytes().await?.as_ref()==b"hello");
-        Ok::<_,anyhow::Error>(())
+    let first = TcpListener::bind("127.0.0.1:0").await?;
+    let other = TcpListener::bind("127.0.0.1:0").await?;
+    let local = format!("http://{}/authorized", first.local_addr()?);
+    let final_url = format!("http://{}/safe", other.local_addr()?);
+    let mut fake = read(&state.db.lock().unwrap(), 1)?;
+    fake.url = local.clone();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let w = state.start(&fake, client);
+    let transport = tokio::spawn(async move {
+        let (r, _) = network::get(&w, &local, None, "").await?;
+        anyhow::ensure!(r.bytes().await?.as_ref() == b"hello");
+        Ok::<_, anyhow::Error>(())
     });
-    let (mut from,headers)=receive(&first).await?;
-    ensure!(headers.contains(ticket)&&headers.contains("referer: https://download.invalid/origin"));
+    let (mut from, headers) = receive(&first).await?;
+    ensure!(
+        headers.contains(ticket) && headers.contains("referer: https://download.invalid/origin")
+    );
     from.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {final_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await?;
-    let (mut to,headers)=receive(&other).await?;
-    ensure!(!headers.contains("cookie:")&&!headers.contains("referer:"));
-    to.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello").await?;
+    let (mut to, headers) = receive(&other).await?;
+    ensure!(!headers.contains("cookie:") && !headers.contains("referer:"));
+    to.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello")
+        .await?;
     transport.await??;
     state.active.lock().unwrap().remove(&1);
-    let mut expired=read(&state.db.lock().unwrap(),1)?;
-    expired.status="Failed · HTTP 403".into();
-    expired.resource=expired.url.clone();
-    expired.tag="\"old\"".into();
-    expired.done=5;
-    std::fs::write(expired.partial(&state.folder),b"wrong")?;
+    let mut expired = read(&state.db.lock().unwrap(), 1)?;
+    expired.status = "Failed · HTTP 403".into();
+    expired.resource = expired.url.clone();
+    expired.tag = "\"old\"".into();
+    expired.done = 5;
+    std::fs::write(expired.partial(&state.folder), b"wrong")?;
     {
-        let db=state.db.lock().unwrap();
-        save(&db,&expired)?;
-        db.execute("INSERT INTO segments(job,start,end,digest) VALUES(1,0,5,?)",[digest(b"wrong")])?;
+        let db = state.db.lock().unwrap();
+        save(&db, &expired)?;
+        db.execute(
+            "INSERT INTO segments(job,start,end,digest) VALUES(1,0,5,?)",
+            [digest(b"wrong")],
+        )?;
     }
-    let new_url=format!("{final_url}?signature=new");
-    ipc::handle(&state,"refresh",json!({"id":1,"url":new_url,"meta":{"accept":"application/octet-stream"}}))?;
-    let refreshed=read(&state.db.lock().unwrap(),1)?;
-    ensure!(refreshed.original==expired.url && refreshed.meta.cookie.is_empty());
-    ipc::handle(&state,"resume",json!(1))?;
-    let runner=tokio::spawn(run(state.clone()));
-    let (mut probe,request)=receive(&other).await?;
+    let new_url = format!("{final_url}?signature=new");
+    ipc::handle(
+        &state,
+        "refresh",
+        json!({"id":1,"url":new_url,"meta":{"accept":"application/octet-stream"}}),
+    )?;
+    let refreshed = read(&state.db.lock().unwrap(), 1)?;
+    ensure!(refreshed.original == expired.url && refreshed.meta.cookie.is_empty());
+    ipc::handle(&state, "resume", json!(1))?;
+    let runner = tokio::spawn(run(state.clone()));
+    let (mut probe, request) = receive(&other).await?;
     ensure!(request.contains("signature=new") && !request.contains("cookie:"));
     probe.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/5\r\nETag: \"old\"\r\nContent-Length: 1\r\nConnection: close\r\n\r\nh").await?;
-    let (mut segment,request)=receive(&other).await?;
+    let (mut segment, request) = receive(&other).await?;
     ensure!(request.contains("range: bytes=0-4"));
     segment.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\nETag: \"old\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await?;
-    let done=status(&state,1,"Complete").await?;
-    ensure!(done.digest==digest(b"hello"));
-    #[cfg(windows)] {
-        let mut zone=done.destination(&state.folder)?.into_os_string();
+    let done = status(&state, 1, "Complete").await?;
+    ensure!(done.digest == digest(b"hello"));
+    #[cfg(windows)]
+    {
+        let mut zone = done.destination(&state.folder)?.into_os_string();
         zone.push(":Zone.Identifier");
         ensure!(std::fs::read_to_string(zone)?.contains("ZoneId=3"));
     }
@@ -776,6 +979,8 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         let query = format!("?{}", format!("file={}&", "a".repeat(150)).repeat(8).trim_end_matches('&'));
         let mut cfg = json!(Settings::default());
         cfg["directory"] = json!(s.folder.join("nested-folder-".repeat(3)));
+        cfg["theme"] = json!("dark");
+        cfg["notifications"]["failed"] = json!(false);
         ipc::handle(s,"settings",cfg)?;
         for n in 1..=2 {
             let name = format!("window-{n}-{}.txt","long".repeat(18));
@@ -798,7 +1003,7 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         window(first).ok_or_else(|| anyhow::anyhow!("First window missing"))?.close()?;
         ensure!(replies.remove(0).await??["ok"] == false);
         let win = window(second).ok_or_else(|| anyhow::anyhow!("Second window missing"))?;
-        win.eval(format!("(()=>{{{LAYOUT} document.querySelector('button[type=submit]').click()}})()"))?;
+        win.eval(format!("(()=>{{{LAYOUT} if(document.documentElement.dataset.theme==='dark') document.querySelector('button[type=submit]').click()}})()"))?;
         let answer = replies.remove(0).await??;
         ensure!(answer["choice"] == "now");
         let accepted = host(json!({"op":"prepare","token":answer["token"],"confirmed":true,
@@ -813,7 +1018,8 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         let progress = desktop.get_webview_window("progress-1").unwrap();
         // Signal successful layout checks through the isolated job's own limit.
         progress.eval(format!(r#"(()=>{{const timer=setInterval(()=>{{
-            if (!document.querySelector('.indeterminate') || !document.querySelector('svg[role=img]')) return;
+            if (document.documentElement.dataset.theme !== 'dark' ||
+                !document.querySelector('.indeterminate') || !document.querySelector('svg[role=img]')) return;
             clearInterval(timer);
             {LAYOUT}
             window.__TAURI_INTERNALS__.invoke('action',{{op:'limit',arg:{{id:1,kib:512}}}});
@@ -824,12 +1030,240 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         stream.write_all(b"0\r\n\r\n").await?;
         let job = status(s, 1, "Complete").await?;
         ensure!(job.category == "Documents" && std::fs::read(job.destination(&s.folder)?)? == b"hello");
-        while desktop.get_webview_window("progress-1").is_none()
+        while desktop.get_webview_window("complete-1").is_none()
             || window(first).is_some() || window(second).is_some() {
             sleep(Duration::from_millis(50)).await;
         }
+        let complete = desktop.get_webview_window("complete-1").unwrap();
+        // Change the theme with all three windows open. Require an acknowledgement
+        // from the rendered page in each window using only its permitted actions.
+        complete.eval(format!(r#"(()=>{{const timer=setInterval(()=>{{
+            if (document.documentElement.dataset.theme !== 'dark' ||
+                !document.body.innerText.includes('SHA-256 verified') ||
+                !document.body.innerText.includes('Plain Text')) return;
+            clearInterval(timer);
+            {LAYOUT}
+            document.querySelector('input[type=checkbox]').click();
+        }},100)}})()"#))?;
+        while s.config.lock().unwrap().0.notifications.dialog {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let mut next = s.config.lock().unwrap().0;
+        next.theme = settings::Theme::Light;
+        ipc::handle(s, "settings", json!(next))?;
+        for (window, command) in [
+            (desktop.get_webview_window("main").unwrap(), "window.__TAURI_INTERNALS__.invoke('action',{op:'rate',arg:13})"),
+            (progress.clone(), "window.__TAURI_INTERNALS__.invoke('action',{op:'limit',arg:{id:1,kib:256}})"),
+            (complete, "document.querySelector('footer button').click()"),
+        ] {
+            window.eval(format!(r#"(()=>{{const timer=setInterval(()=>{{
+                if (document.documentElement.dataset.theme !== 'light' ||
+                    getComputedStyle(document.body).backgroundColor !== 'rgb(247, 249, 250)') return;
+                clearInterval(timer);
+                {command}
+            }},100)}})()"#))?;
+        }
+        while desktop.get_webview_window("complete-1").is_some() || s.rate.get() != 13
+            || progress::limit(&s.db.lock().unwrap(), 1)? != 256 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        progress.close()?;
+        ensure!(read(&s.db.lock().unwrap(),1)?.status == "Complete");
+        ensure!(!Settings::load(&s.db.lock().unwrap())?.notifications.dialog);
+
+        // Finish two live transfers together. Automatic progress cleanup must
+        // leave both completion windows and their records independent.
+        next.progress.close_on_complete = true;
+        next.notifications.dialog = true;
+        next.theme = settings::Theme::System;
+        ipc::handle(s, "settings", json!(next))?;
+        ipc::handle(s, "rate", json!(0))?;
+        for id in [2, 3] {
+            ipc::handle(s, "add", json!({"url":format!("{site}/{id}.txt")}))?;
+        }
+        let (mut a, _) = receive(&listener).await?;
+        let (mut b, _) = receive(&listener).await?;
+        let present = |label: &str| desktop.get_webview_window(label).is_some();
+        while !present("progress-2") || !present("progress-3") {
+            sleep(Duration::from_millis(50)).await;
+        }
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        tokio::try_join!(a.write_all(response), b.write_all(response))?;
+        while !present("complete-2") || !present("complete-3")
+            || present("progress-2") || present("progress-3") {
+            sleep(Duration::from_millis(50)).await;
+        }
+        ensure!(!present("complete-1"));
+        for id in [2, 3] {
+            let win = desktop.get_webview_window(&format!("complete-{id}")).unwrap();
+            win.eval(r#"(()=>{const timer=setInterval(()=>{
+                const system=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';
+                if(document.documentElement.dataset.theme!==system ||
+                    !document.body.innerText.includes('SHA-256 verified')) return;
+                clearInterval(timer);
+                document.querySelector('footer button').click();
+            },100)})()"#)?;
+        }
+        while present("complete-2") || present("complete-3") {
+            sleep(Duration::from_millis(50)).await;
+        }
+        ensure!(jobs(&s.db.lock().unwrap())?.iter().all(completion::verified));
+        for id in [4,5] {
+            ipc::handle(s,"add",json!({"url":format!("{site}/pending-{id}"),"at":now()+3600}))?;
+        }
+        desktop.get_webview_window("main").unwrap().eval(r#"(()=>{
+            const timer=setInterval(async()=>{
+                const rows=document.querySelectorAll('input[aria-label^="Select pending-"]');
+                if(rows.length!==2)return;
+                clearInterval(timer);
+                const click=async text=>{
+                    const root=document.querySelector('dialog[open]') || document.querySelector('[title="Clear selection"]').parentElement;
+                    [...root.querySelectorAll('button')].find(b=>b.textContent===text).click();
+                    await new Promise(requestAnimationFrame);
+                };
+                rows.forEach(row=>row.click());
+                await new Promise(requestAnimationFrame);
+                await click('Remove');
+                if(document.querySelectorAll('dialog[open] li').length!==2)return;
+                await click('Go back');
+                await click('Cancel');
+                if(document.querySelectorAll('dialog[open] li').length!==2)return;
+                await click('Cancel downloads');
+            },100);
+        })()"#)?;
+        for id in [4,5] {
+            status(s,id,"Cancelled").await?;
+        }
         Ok(())
     }).await?
+}
+
+#[cfg(test)]
+#[test]
+fn simultaneous_host_connections_reopen_the_same_profile() -> R<()> {
+    let dir = tempfile::tempdir()?;
+    let desktop = open(dir.path())?;
+    let path = dir.path().join("test.sqlite");
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let handles = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..8 {
+                        let db = database(path.clone())?;
+                        ensure!(Settings::load(&db)? == Settings::default());
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+            })
+            .collect::<Vec<_>>();
+        for thread in handles {
+            thread.join().unwrap()?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+    ensure!(jobs(&desktop.db.lock().unwrap())?.is_empty());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn deletion_requires_saved_hash_and_unchanged_contents() -> R<()> {
+    let dir = tempfile::tempdir()?;
+    let s = open(dir.path())?;
+    std::fs::create_dir(&s.folder)?;
+    enqueue(
+        &mut s.db.lock().unwrap(),
+        "https://example.invalid/file",
+        0,
+        "Main",
+        false,
+    )?;
+    let mut job = read(&s.db.lock().unwrap(), 1)?;
+    job.status = "Complete".into();
+    job.size = 5;
+    job.done = 5;
+    let path = job.destination(&s.folder)?;
+    std::fs::write(&path, b"other")?;
+    for hash in [String::new(), digest(b"hello")] {
+        job.digest = hash;
+        save(&s.db.lock().unwrap(), &job)?;
+        ensure!(management::delete(&s, 1, true).is_err());
+        ensure!(std::fs::read(&path)? == b"other");
+        ensure!(read(&s.db.lock().unwrap(), 1)?.status == "Complete");
+    }
+    std::fs::write(&path, b"hello")?;
+    management::delete(&s, 1, true)?;
+    ensure!(!path.try_exists()? && read(&s.db.lock().unwrap(), 1)?.status == "Deleted");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn changing_global_speed_wakes_active_downloads() -> R<()> {
+    let dir = tempfile::tempdir()?;
+    let s = open(dir.path())?;
+    let w = s.start(&Job::default(), reqwest::Client::new());
+    ipc::handle(&s, "rate", json!(1))?;
+    network::pace(&w, 32768).await;
+    let wait = network::pace(&w, 32768);
+    tokio::pin!(wait);
+    ensure!(timeout(Duration::from_millis(20), &mut wait).await.is_err());
+    ipc::handle(&s, "rate", json!(0))?;
+    timeout(Duration::from_secs(1), wait).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_events_require_a_new_joined_publication() -> R<()> {
+    use completion::Event;
+    let dir = tempfile::tempdir()?;
+    let s = open(dir.path())?;
+    std::fs::create_dir(&s.folder)?;
+    let claim = || -> R<(Job, Arc<Worker>)> {
+        let mut db = s.db.lock().unwrap();
+        enqueue(&mut db, "https://example.invalid/file", 0, "Main", false)?;
+        let mut job = read(&db, db.last_insert_rowid())?;
+        job.status = "Downloading".into();
+        job.done = 5;
+        job.size = 5;
+        save(&db, &job)?;
+        let client = s.config.lock().unwrap().1.clone();
+        Ok((job.clone(), s.start(&job, client)))
+    };
+    let (mut a, first) = claim()?;
+    let (mut b, second) = claim()?;
+    for (job, worker) in [(&mut a, first), (&mut b, second)] {
+        let part = job.partial(&s.folder);
+        std::fs::write(&part, b"hello")?;
+        job.digest = publish::file_digest(&part, 5)?;
+        publish::finish(&worker, job, &part)?;
+    }
+    for job in [b, a] {
+        let id = job.id;
+        ensure!(management::joined(&s, id, Ok(()))? == Some(Event::Completed(id, job.name)));
+        ensure!(management::joined(&s, id, Ok(()))?.is_none());
+    }
+    let (mut corrupt, worker) = claim()?;
+    let part = corrupt.partial(&s.folder);
+    std::fs::write(&part, b"hello")?;
+    corrupt.digest = "0".repeat(64);
+    let outcome = publish::finish(&worker, &mut corrupt, &part);
+    ensure!(outcome.is_err());
+    let id = corrupt.id;
+    ensure!(management::joined(&s, id, outcome)? == Some(Event::Failed(id, corrupt.name)));
+    ensure!(read(&s.db.lock().unwrap(), id)?
+        .status
+        .starts_with("Failed"));
+    let (cancel, _worker) = claim()?;
+    management::stop(&s, cancel.id, false)?;
+    ensure!(management::joined(&s, cancel.id, Err(engine::Stopped.into()))?.is_none());
+    ensure!(read(&s.db.lock().unwrap(), cancel.id)?.status == "Cancelled");
+    let restarted = open(dir.path())?;
+    ensure!(management::joined(&restarted, 1, Ok(()))?.is_none());
+    Ok(())
 }
 
 #[cfg(test)]

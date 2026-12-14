@@ -91,7 +91,7 @@ struct Slot {
 
 #[derive(Default)]
 pub(super) struct Windows {
-    handle: OnceLock<AppHandle>,
+    pub(super) handle: OnceLock<AppHandle>,
     slots: Mutex<HashMap<i64, Slot>>,
 }
 
@@ -226,7 +226,8 @@ fn title(frame: &Value) -> String {
     let prefix = if status == "Complete" {
         "100%".into()
     } else if size > 0 {
-        let units = ((u128::from(done) * 10000 + u128::from(size)/2) / u128::from(size)).min(9999);
+        let units =
+            ((u128::from(done) * 10000 + u128::from(size) / 2) / u128::from(size)).min(9999);
         format!("{}.{:02}%", units / 100, units % 100)
     } else {
         status.split(' ').next().unwrap_or_default().to_owned()
@@ -304,23 +305,7 @@ pub(super) fn open(s: &Shared, id: i64, automatic: bool) -> R<()> {
     let (width, height) = bounds
         .as_ref()
         .map_or((580., 660.), |b| (b.width, b.height));
-    let builder =
-        WebviewWindowBuilder::new(app, &name, WebviewUrl::App("frontend/progress.html".into()));
-    // All local pages use the same WebView2 arguments and data directory.
-    // Reuse the renderer for Hyper's own origin to keep memory per view low.
-    #[cfg(windows)]
-    let builder = match app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|w| w.label == "main")
-        .and_then(|w| w.additional_browser_args.as_deref())
-    {
-        Some(args) => builder.additional_browser_args(args),
-        None => builder,
-    };
-    let result = builder
+    let result = builder(app, s, &name, "frontend/progress.html")
         .title("Download progress — Hyper")
         .visible(false)
         .focused(!automatic)
@@ -371,9 +356,39 @@ pub(super) fn open(s: &Shared, id: i64, automatic: bool) -> R<()> {
             let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
         }
     }
+    appearance::prepare(&win, s);
     win.show()?;
     if !automatic {
         win.set_focus()?;
     }
     Ok(())
+}
+
+pub(super) fn builder<'a>(
+    app: &'a AppHandle,
+    s: &Shared,
+    label: &str,
+    page: &str,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()));
+    // Sharing WebView2 arguments allows renderer reuse for all Hyper pages.
+    #[cfg(windows)]
+    let builder = match app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .and_then(|w| w.additional_browser_args.as_deref())
+    {
+        Some(args) => builder.additional_browser_args(args),
+        None => builder,
+    };
+    let theme = s.config.lock().unwrap().0.theme;
+    builder
+        .theme(theme.native())
+        .background_color(appearance::background(
+            theme,
+            app.get_webview_window("main").as_ref(),
+        ))
 }

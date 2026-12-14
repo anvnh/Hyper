@@ -36,7 +36,20 @@ Windows debug build, embedded frontend. These are observations from one machine,
 | Payload disk reads / writes, MB | 200 / 100 | 200 / 100 |
 | 8 MiB smoke median, ms | 479 | 541 |
 
-Five history samples in microseconds were 66279, 66466, 66293, 69505, 69075 before and 4484, 1014, 961, 953, 994 after. The page timing includes a cold request and four warm requests. It measures the cost of returning the first screen, not loading every page. Search can still scan many encrypted records on the first query. A bounded in-memory cache holds up to 512 sanitized rows and 8,192 search labels. The scheduler checks a small SQLite change counter and scheduled time at most 500 ms apart when idle. It pushes changes and active counters to the webview. No full-list timer remains.
+Five history samples in microseconds were 66279, 66466, 66293, 69505, 69075 before and 4484, 1014, 961, 953, 994 after. The page timing includes a cold request and four warm requests. It measures the cost of returning the first screen. The scheduler checks a small SQLite change counter and scheduled time at most 500 ms apart when idle. It pushes changes and active counters to the webview. No full-list timer remains.
+
+## Repeated history searches
+
+Run `cargo test history_search -- --ignored --nocapture`. The Windows debug test creates encrypted completed jobs in an in-memory database, opens the first page five times, then runs the three searches below in order. It checks the result counts. Each cell measures one backend list call in milliseconds, excluding setup, UI debounce and rendering.
+
+| Rows | Cache | file9 | file99 | file999 |
+| ---: | --- | ---: | ---: | ---: |
+| 10,000 | Before | 735 | 746 | 815 |
+| 10,000 | After | 557 | 15 | 12 |
+| 50,000 | Before | 3,543 | 3,547 | 3,543 |
+| 50,000 | After | 2,773 | 56 | 52 |
+
+The previous cache cleared all 8,192 labels when full. The current cache holds up to 65,536 labels in memory and evicts the lowest job ID first. It builds labels directly from decrypted jobs and stores up to 512 display rows separately. A first search still decrypts uncached jobs. Histories beyond the label limit can require repeated decryption of older records.
 
 The 100 MB run used one generated 100,000,000-byte payload, with an independent expected SHA-256, real requests, file writes, synchronization, verification and publication. Process counters include the loopback server and may include other work. RSS endpoints are not peak memory. Process I/O includes non-disk operations. Payload counters measure logical reads and writes, not physical device traffic. Startup excludes paint. The 8 MiB runs were 479,482,477,479,490 ms before and 549,541,541,527,540 ms after. The intermediate run regressed. The final rebuild, with a separate reader on WAL databases, recorded 445,451,454,448,444 ms (median 448 ms). The variation and single larger sample cannot establish a general speedup.
 

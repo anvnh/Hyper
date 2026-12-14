@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     time::Instant,
 };
-use tauri::{AppHandle, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, WindowEvent};
 
 const UNLIMITED: u64 = i64::MAX as u64;
 
@@ -282,31 +282,19 @@ pub fn window_id(label: &str) -> Option<i64> {
 
 fn open(app: &AppHandle, s: &Shared, id: i64, offset: usize) -> R<()> {
     pending(&s.db.lock().unwrap(), id)?;
-    let builder = WebviewWindowBuilder::new(
+    let win = windows::builder(
         app,
-        format!("confirm-{id}"),
-        WebviewUrl::App("frontend/confirmation.html".into()),
-    );
-    #[cfg(windows)]
-    let builder = match app
-        .config()
-        .app
-        .windows
-        .iter()
-        .find(|w| w.label == "main")
-        .and_then(|w| w.additional_browser_args.as_deref())
-    {
-        Some(args) => builder.additional_browser_args(args),
-        None => builder,
-    };
-    let win = builder
-        .title("Download file — Hyper")
-        .visible(false)
-        .inner_size(620., 600.)
-        .min_inner_size(490., 400.)
-        .prevent_overflow()
-        .center()
-        .build()?;
+        s,
+        &format!("confirm-{id}"),
+        "frontend/confirmation.html",
+    )
+    .title("Download file — Hyper")
+    .visible(false)
+    .inner_size(620., 600.)
+    .min_inner_size(490., 400.)
+    .prevent_overflow()
+    .center()
+    .build()?;
     let state = s.clone();
     win.on_window_event(move |event| {
         if matches!(
@@ -323,6 +311,7 @@ fn open(app: &AppHandle, s: &Shared, id: i64, offset: usize) -> R<()> {
         position.y += shift;
         let _ = win.set_position(position);
     }
+    appearance::prepare(&win, s);
     let live = pending(&s.db.lock().unwrap(), id).is_ok();
     if !live || win.show().is_err() {
         let _ = win.destroy();

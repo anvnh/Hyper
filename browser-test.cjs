@@ -6,7 +6,13 @@ function loadHelpers(file){
  vm.runInNewContext(code,{exports})
  return exports
 }
-const {percentDone,percentText}=loadHelpers('utils.ts')
+const {percentDone,percentText,needsConfirmation}=loadHelpers('utils.ts')
+const complete={status:'Complete'},partial={status:'Paused'}
+assert.ok(needsConfirmation('delete',[complete]))
+assert.ok(needsConfirmation('cancel',[partial]))
+assert.ok(needsConfirmation('remove',[complete,partial]))
+assert.ok(!needsConfirmation('remove',[complete]))
+assert.ok(!needsConfirmation('resume',[partial]))
 for(const [done,size,status,text] of [
  [76,10000,'Downloading','0.76%'],[1,3,'Paused','33.33%'],[2**40,2**41,'Downloading','50.00%'],
  [0,0,'Downloading','—'],[999999,1000000,'Downloading','99.99%'],[10,10,'Finalizing','99.99%'],
@@ -298,6 +304,25 @@ async function run(label){
    await first
    assert.deepEqual(log,['prompt','pause','prepare','cancel','commit'])
  }
+ const firstKey='handoff-'+'a'.repeat(32), secondKey='handoff-'+'b'.repeat(32)
+ api.storage.local.get=async()=>prefs
+ for(const k of Object.keys(prefs))if(k.startsWith('handoff-'))delete prefs[k]
+ prefs[firstKey]={id:1,start:'x',phase:'offered'}
+ prefs[secondKey]={id:2,start:'x',phase:'offered'}
+ const resumed=[], alarms=[]
+ api.alarms.create=async name=>alarms.push(name)
+ api.downloads.search=async()=>[{startTime:'x',state:'in_progress',paused:true}]
+ api.downloads.resume=async id=>{
+   if(id===1&&!alarms.length)throw Error('Temporary resume failure')
+   resumed.push(id)
+ }
+ await api.runtime.onStartup.fire()
+ assert.deepEqual(resumed,[2])
+ assert.deepEqual(alarms,[firstKey])
+ assert.ok(prefs[firstKey]&&!prefs[secondKey])
+ await api.alarms.onAlarm.fire({name:firstKey})
+ assert.deepEqual(resumed,[2,1])
+ assert.ok(!prefs[firstKey])
  return label+' simulated API checks passed including interception timing, fallback and verified redirects'
 }
 // An unresolved suggest callback must fail the test even if the event loop is otherwise idle.

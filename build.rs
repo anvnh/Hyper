@@ -109,21 +109,47 @@ fn prepare_debug_output() {
     extern "system" {
         fn MoveFileW(from: *const u16, to: *const u16) -> i32;
     }
-    let wide = |p: &std::path::Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let wide = |p: &std::path::Path| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
     let from = wide(&exe);
     let backup = dir.join(format!("hyper-manager-{}.running", std::process::id()));
     let to = wide(&backup);
     // Both UTF-16 buffers are NUL terminated and live through the call.
     if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
-        println!("cargo:warning=Could not move locked debug image: {}", std::io::Error::last_os_error());
+        println!(
+            "cargo:warning=Could not move locked debug image: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
 fn main() {
     for path in [
-        "src", "browser-test.cjs", "chrome/menu.js", "firefox/menu.js", "chrome/manifest.json", "firefox/manifest.json",
-        "progress.tsx", "frontend/progress.html", "ui.tsx", "hooks.ts", "dialogs.tsx", "TransferRow.tsx", "utils.ts", "types.ts", "api.ts",
-        "fileType.ts", "confirmation.tsx", "frontend/confirmation.html",
+        "src",
+        "browser-test.cjs",
+        "chrome/menu.js",
+        "firefox/menu.js",
+        "chrome/manifest.json",
+        "firefox/manifest.json",
+        "progress.tsx",
+        "frontend/progress.html",
+        "ui.tsx",
+        "hooks.ts",
+        "dialogs.tsx",
+        "TransferRow.tsx",
+        "utils.ts",
+        "types.ts",
+        "api.ts",
+        "fileType.ts",
+        "confirmation.tsx",
+        "frontend/confirmation.html",
+        "completion.tsx",
+        "frontend/completion.html",
+        "appearance.ts",
         "style.css",
         "button.tsx",
         "frontend/desktop.html",
