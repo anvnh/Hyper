@@ -32,6 +32,20 @@ pub fn dispatch(s: &Shared, event: Event, elapsed: Option<Duration>) {
     if success && prefs.dialog {
         s.completions.lock().unwrap().enqueue(id, elapsed);
         pump(s);
+    } else if success {
+        finished(s, id, false);
+    }
+}
+
+fn finished(s: &App, id: i64, shown: bool) {
+    let auto_close = s.config.lock().unwrap().0.progress.close_on_complete;
+    s.windows.completed(id, shown, auto_close);
+}
+
+pub fn clear_pending(s: &App) {
+    let pending = s.completions.lock().unwrap().take_pending();
+    for (id, _) in pending {
+        finished(s, id, false);
     }
 }
 
@@ -56,8 +70,8 @@ impl Queue {
         }
     }
 
-    pub fn clear_pending(&mut self) {
-        self.pending.clear();
+    fn take_pending(&mut self) -> VecDeque<Entry> {
+        std::mem::take(&mut self.pending)
     }
 
     fn reserve(&mut self) -> Option<(usize, i64)> {
@@ -82,6 +96,7 @@ fn pump(s: &Shared) {
         let state = s.clone();
         tauri::async_runtime::spawn_blocking(move || {
             if open(&state, slot, id).is_err() {
+                finished(&state, id, false);
                 state.completions.lock().unwrap().release(slot, id);
                 pump(&state);
             }
@@ -122,7 +137,10 @@ fn open(s: &Shared, slot: usize, id: i64) -> R<()> {
         let _ = win.set_position(pos);
     }
     appearance::prepare(&win, s);
-    if !s.config.lock().unwrap().0.notifications.dialog || win.show().is_err() {
+    let enabled = s.config.lock().unwrap().0.notifications.dialog;
+    let shown = enabled && win.show().is_ok();
+    finished(s, id, shown);
+    if !shown {
         win.destroy()?;
     }
     Ok(())
@@ -130,6 +148,45 @@ fn open(s: &Shared, slot: usize, id: i64) -> R<()> {
 
 pub fn window_id(label: &str) -> Option<i64> {
     label.strip_prefix("complete-")?.parse().ok()
+}
+
+#[cfg(windows)]
+fn select_file(path: &std::path::Path) -> R<()> {
+    use ::windows::{
+        core::HSTRING,
+        Win32::{
+            System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+            UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
+        },
+    };
+    let path = HSTRING::from(path.as_os_str());
+    // A full item ID with no child list selects the file in its parent.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let item = ILCreateFromPathW(&path);
+        if item.is_null() {
+            CoUninitialize();
+            anyhow::bail!("Cannot select file");
+        }
+        let result = SHOpenFolderAndSelectItems(item, None, 0);
+        ILFree(Some(item));
+        CoUninitialize();
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn select_file(path: &std::path::Path) -> R<()> {
+    let uri = reqwest::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
+    zbus::blocking::Connection::session()?.call_method(
+        Some("org.freedesktop.FileManager1"),
+        "/org/freedesktop/FileManager1",
+        Some("org.freedesktop.FileManager1"),
+        "ShowItems",
+        &(vec![uri.as_str()], ""),
+    )?;
+    Ok(())
 }
 
 pub fn action(s: &Shared, win: &WebviewWindow, id: i64, op: &str, arg: Value) -> R<Value> {
@@ -155,7 +212,15 @@ pub fn action(s: &Shared, win: &WebviewWindow, id: i64, op: &str, arg: Value) ->
             }));
         }
         "showDialog" => appearance::set_dialog(s, serde_json::from_value(arg)?)?,
-        "open" | "folder" => return ipc::handle(s, op, json!(id)),
+        "folder" => {
+            if let Ok(management::External::Open(path)) = management::external(s, id, "open") {
+                if select_file(&path).is_ok() {
+                    return Ok(Value::Null);
+                }
+            }
+            return ipc::handle(s, "folder", json!(id));
+        }
+        "open" => return ipc::handle(s, op, json!(id)),
         "close" => win.close()?,
         _ => anyhow::bail!("Unavailable in this window"),
     }
@@ -183,7 +248,7 @@ mod tests {
         assert_eq!(q.reserve(), Some((1, 4)));
         q.release(1, 2);
         assert_eq!(q.reserve(), None);
-        q.clear_pending();
+        assert_eq!(q.take_pending(), [(5, None), (6, None)]);
         q.release(1, 4);
         assert_eq!(q.reserve(), None);
     }

@@ -190,7 +190,8 @@ mod tests {
         assert!(settings.progress.show && settings.progress.remember_bounds);
         settings.progress.show = false;
         settings.progress.always_on_top = true;
-        settings.progress.close_on_complete = true;
+        assert!(settings.progress.close_on_complete);
+        settings.progress.close_on_complete = false;
         settings.save(&db)?;
         enqueue(&mut db, "https://example.invalid/file", 0, "Main", false)?;
         let mut job = read(&db, 1)?;

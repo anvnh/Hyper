@@ -56,7 +56,7 @@ impl Subscribers {
 
 pub fn changed(s: &Shared) {
     if !s.config.lock().unwrap().0.notifications.dialog {
-        s.completions.lock().unwrap().clear_pending();
+        completion::clear_pending(s);
     }
     s.appearance.broadcast(s);
     if let Some(app) = s.windows.handle.get() {

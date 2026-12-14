@@ -67,6 +67,7 @@ export function useCompletion() {
   const [file, setFile] = useState<Completion>();
   const [error, warn] = useState("");
   const [pending, setPending] = useState(false);
+  const busy = useRef(false);
   const show = useShowDialog();
   useEffect(() => {
     let live = true;
@@ -75,14 +76,26 @@ export function useCompletion() {
     }).catch(e => { if (live) warn(String(e)); });
     return () => { live = false; };
   }, []);
-  async function run(op: "close" | "open" | "folder" | "showDialog", enabled?: boolean) {
-    if (pending) return;
+  const run = useCallback(async (op: "close" | "open" | "folder" | "showDialog", enabled?: boolean) => {
+    if (busy.current) return;
+    busy.current = true;
     setPending(true);
     warn("");
-    try { await action(op, enabled); }
-    catch (e) { warn(String(e)); }
-    finally { setPending(false); }
-  }
+    try {
+      await action(op, enabled);
+      if (op === "open" || op === "folder") await action("close");
+      if (op !== "showDialog") return;
+    } catch (e) { warn(String(e)); }
+    busy.current = false;
+    setPending(false);
+  }, []);
+  useEffect(() => {
+    const dismiss = (e: KeyboardEvent) => {
+      if (e.key === "Escape") void run("close");
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [run]);
   return { file, show, pending, error, run };
 }
 

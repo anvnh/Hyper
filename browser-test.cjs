@@ -1,10 +1,44 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),crypto=require('node:crypto')
 const ts=require('typescript')
-function loadHelpers(file){
+function loadHelpers(file,globals={}){
  const exports={}
  const code=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText
- vm.runInNewContext(code,{exports})
+ vm.runInNewContext(code,{exports,...globals})
  return exports
+}
+async function completionActions(){
+ const calls=[],errors=[]
+ let escape,fail=true
+ const modules={
+  react:{useCallback:f=>f,useRef:current=>({current}),useEffect:f=>f(),
+   useState:value=>[value,next=>{if(typeof next==='string'&&next)errors.push(next)}]},
+  './appearance':{useShowDialog:()=>true},
+  './api':{action:async(op,arg)=>{
+   if(op==='completion')return {}
+   calls.push([op,arg])
+   if(fail&&op==='open')throw 'File unavailable'
+  }}
+ }
+ const {useCompletion}=loadHelpers('hooks.ts',{require:name=>modules[name],
+  window:{addEventListener:(name,f)=>{if(name==='keydown')escape=f}}})
+ const {run}=useCompletion()
+ await run('showDialog',false)
+ await run('open')
+ assert.deepEqual(errors,['File unavailable'])
+ assert.deepEqual(calls,[['showDialog',false],['open',undefined]])
+ fail=false
+ for(const op of ['open','folder']){
+  calls.length=0
+  const retry=op==='open'?run:useCompletion().run
+  await Promise.all([retry(op),retry(op)])
+  await retry(op)
+  assert.deepEqual(calls,[[op,undefined],['close',undefined]])
+ }
+ calls.length=0
+ useCompletion()
+ escape({key:'Escape'})
+ assert.deepEqual(calls,[['close',undefined]])
+ return 'Completion dialog actions passed'
 }
 const {percentDone,percentText,needsConfirmation}=loadHelpers('utils.ts')
 const complete={status:'Complete'},partial={status:'Paused'}
@@ -327,7 +361,7 @@ async function run(label){
 }
 // An unresolved suggest callback must fail the test even if the event loop is otherwise idle.
 const watchdog=setTimeout(()=>{throw Error('Browser handoff timed out')},10000)
-Promise.all(['chrome','chromium','firefox'].map(run)).then(results=>{
+Promise.all([...['chrome','chromium','firefox'].map(run),completionActions()]).then(results=>{
  fs.mkdirSync('target',{recursive:true})
  fs.writeFileSync('target/browser-tests.txt',results.join('\n'))
 }).catch(error=>{fs.writeFileSync('target/browser-error.txt',error.stack);console.error(error);process.exitCode=1}).finally(()=>clearTimeout(watchdog))

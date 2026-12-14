@@ -21,7 +21,7 @@ impl Default for Preferences {
         Self {
             show: true,
             always_on_top: false,
-            close_on_complete: false,
+            close_on_complete: true,
             remember_bounds: true,
         }
     }
@@ -83,10 +83,18 @@ struct Subscription {
 }
 
 #[derive(Default)]
+enum Lifecycle {
+    #[default]
+    Opening,
+    Ready(Box<WebviewWindow>),
+    Closing,
+    Reopened,
+}
+
+#[derive(Default)]
 struct Slot {
     subscription: Option<Arc<Subscription>>,
-    // Manually reopening a completed file must not immediately close it.
-    close_eligible: bool,
+    lifecycle: Lifecycle,
 }
 
 #[derive(Default)]
@@ -96,6 +104,23 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub fn completed(&self, id: i64, shown: bool, auto_close: bool) {
+        if !shown && !auto_close {
+            return;
+        }
+        let mut slots = self.slots.lock().unwrap();
+        let Some(slot) = slots.get_mut(&id) else {
+            return;
+        };
+        if matches!(slot.lifecycle, Lifecycle::Reopened) {
+            return;
+        }
+        if let Lifecycle::Ready(win) = std::mem::replace(&mut slot.lifecycle, Lifecycle::Closing) {
+            drop(slots);
+            let _ = win.close();
+        }
+    }
+
     pub fn attach(&self, handle: AppHandle) {
         let _ = self.handle.set(handle);
     }
@@ -153,9 +178,9 @@ impl Windows {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(&id, v)| Some((id, v.close_eligible, v.subscription.clone()?)))
+            .filter_map(|(&id, v)| Some((id, v.subscription.clone()?)))
             .collect();
-        for (id, close, sub) in subscriptions {
+        for (id, sub) in subscriptions {
             let dirty = sub.dirty.swap(false, Relaxed);
             let result = {
                 let mut feed = sub.feed.lock().unwrap();
@@ -175,11 +200,7 @@ impl Windows {
             let Some(win) = app.get_webview_window(&label(id)) else {
                 continue;
             };
-            if frame.is_null()
-                || (close
-                    && frame["status"] == "Complete"
-                    && s.config.lock().unwrap().0.progress.close_on_complete)
-            {
+            if frame.is_null() {
                 let _ = win.close();
                 continue;
             }
@@ -203,6 +224,27 @@ impl Windows {
             }
         }
     }
+}
+
+#[test]
+fn completion_during_open_only_closes_the_matching_transfer() {
+    let windows = Windows::default();
+    for id in 1..=4 {
+        windows.slots.lock().unwrap().insert(id, Slot::default());
+    }
+    windows.slots.lock().unwrap().get_mut(&4).unwrap().lifecycle = Lifecycle::Reopened;
+    windows.completed(1, false, false);
+    windows.completed(2, true, false);
+    windows.completed(2, true, false);
+    windows.completed(3, false, true);
+    windows.completed(4, true, true);
+    windows.completed(5, true, true);
+    let slots = windows.slots.lock().unwrap();
+    assert_eq!(slots.len(), 4);
+    assert!(matches!(slots[&1].lifecycle, Lifecycle::Opening));
+    assert!(matches!(slots[&2].lifecycle, Lifecycle::Closing));
+    assert!(matches!(slots[&3].lifecycle, Lifecycle::Closing));
+    assert!(matches!(slots[&4].lifecycle, Lifecycle::Reopened));
 }
 
 #[test]
@@ -236,36 +278,28 @@ fn title(frame: &Value) -> String {
 }
 
 pub(super) fn started(s: &Shared, id: i64) {
-    if s.windows.handle.get().is_none() {
-        return;
+    if s.windows.handle.get().is_some() && open(s, id, true).is_err() {
+        eprintln!("Unable to open download progress window");
     }
-    let state = s.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if open(&state, id, true).is_err() {
-            eprintln!("Unable to open download progress window");
-        }
-    });
 }
 
-// Both the scheduler and the list call this off the UI thread. Reserve the
-// label before building, but release the mutex before any Tauri calls.
+// Reserve before the scheduler can dispatch a fast completion.
 pub(super) fn open(s: &Shared, id: i64, automatic: bool) -> R<()> {
     let desk = &s.windows;
     let app = desk
         .handle
         .get()
         .ok_or_else(|| anyhow::anyhow!("Desktop unavailable"))?;
-    let name = label(id);
-    if let Some(win) = app.get_webview_window(&name) {
-        if !automatic {
+    if !automatic {
+        if let Some(win) = app.get_webview_window(&label(id)) {
             win.unminimize()?;
             win.show()?;
             win.set_focus()?;
+            return Ok(());
         }
-        return Ok(());
     }
     let prefs = s.config.lock().unwrap().0.progress;
-    let (complete, bounds) = {
+    let (offset, bounds) = {
         let db = s.db.lock().unwrap();
         let complete: bool =
             db.query_row("SELECT state='Complete' FROM jobs WHERE id=?", [id], |r| {
@@ -282,12 +316,9 @@ pub(super) fn open(s: &Shared, id: i64, automatic: bool) -> R<()> {
         } else {
             None
         };
-        (complete, bounds)
-    };
-    if automatic && complete && prefs.close_on_complete {
-        return Ok(());
-    }
-    let offset = {
+        if automatic && complete && prefs.close_on_complete {
+            return Ok(());
+        }
         let mut slots = desk.slots.lock().unwrap();
         if slots.contains_key(&id) {
             return Ok(());
@@ -296,16 +327,44 @@ pub(super) fn open(s: &Shared, id: i64, automatic: bool) -> R<()> {
         slots.insert(
             id,
             Slot {
+                lifecycle: if complete && !automatic {
+                    Lifecycle::Reopened
+                } else {
+                    Lifecycle::Opening
+                },
                 subscription: None,
-                close_eligible: !complete,
             },
         );
-        offset
+        (offset, bounds)
     };
+    if automatic {
+        let state = s.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if build(&state, id, true, offset, bounds).is_err() {
+                eprintln!("Unable to open download progress window");
+            }
+        });
+        Ok(())
+    } else {
+        build(s, id, false, offset, bounds)
+    }
+}
+
+fn build(s: &Shared, id: i64, automatic: bool, offset: usize, bounds: Option<Bounds>) -> R<()> {
+    let desk = &s.windows;
+    let app = desk.handle.get().unwrap();
+    let prefs = s.config.lock().unwrap().0.progress;
+    {
+        let mut slots = desk.slots.lock().unwrap();
+        if matches!(slots[&id].lifecycle, Lifecycle::Closing) {
+            slots.remove(&id);
+            return Ok(());
+        }
+    }
     let (width, height) = bounds
         .as_ref()
         .map_or((580., 660.), |b| (b.width, b.height));
-    let result = builder(app, s, &name, "frontend/progress.html")
+    let result = builder(app, s, &label(id), "frontend/progress.html")
         .title("Download progress — Hyper")
         .visible(false)
         .focused(!automatic)
@@ -357,7 +416,25 @@ pub(super) fn open(s: &Shared, id: i64, automatic: bool) -> R<()> {
         }
     }
     appearance::prepare(&win, s);
-    win.show()?;
+    {
+        let mut slots = desk.slots.lock().unwrap();
+        let Some(slot) = slots.get_mut(&id) else {
+            return Ok(());
+        };
+        match slot.lifecycle {
+            Lifecycle::Closing => {
+                drop(slots);
+                win.destroy()?;
+                return Ok(());
+            }
+            Lifecycle::Opening => slot.lifecycle = Lifecycle::Ready(Box::new(win.clone())),
+            _ => {}
+        }
+    }
+    if let Err(err) = win.show() {
+        let _ = win.destroy();
+        return Err(err.into());
+    }
     if !automatic {
         win.set_focus()?;
     }

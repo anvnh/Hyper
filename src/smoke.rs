@@ -1031,10 +1031,13 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         let job = status(s, 1, "Complete").await?;
         ensure!(job.category == "Documents" && std::fs::read(job.destination(&s.folder)?)? == b"hello");
         while desktop.get_webview_window("complete-1").is_none()
+            || desktop.get_webview_window("progress-1").is_some()
             || window(first).is_some() || window(second).is_some() {
             sleep(Duration::from_millis(50)).await;
         }
         let complete = desktop.get_webview_window("complete-1").unwrap();
+        ipc::handle(s, "progress", json!(1))?;
+        let progress = desktop.get_webview_window("progress-1").unwrap();
         // Change the theme with all three windows open. Require an acknowledgement
         // from the rendered page in each window using only its permitted actions.
         complete.eval(format!(r#"(()=>{{const timer=setInterval(()=>{{
@@ -1067,13 +1070,12 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
             || progress::limit(&s.db.lock().unwrap(), 1)? != 256 {
             sleep(Duration::from_millis(50)).await;
         }
-        progress.close()?;
         ensure!(read(&s.db.lock().unwrap(),1)?.status == "Complete");
         ensure!(!Settings::load(&s.db.lock().unwrap())?.notifications.dialog);
 
         // Finish two live transfers together. Automatic progress cleanup must
         // leave both completion windows and their records independent.
-        next.progress.close_on_complete = true;
+        next.progress.close_on_complete = false;
         next.notifications.dialog = true;
         next.theme = settings::Theme::System;
         ipc::handle(s, "settings", json!(next))?;
@@ -1094,6 +1096,8 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
             sleep(Duration::from_millis(50)).await;
         }
         ensure!(!present("complete-1"));
+        ensure!(present("progress-1"));
+        progress.close()?;
         for id in [2, 3] {
             let win = desktop.get_webview_window(&format!("complete-{id}")).unwrap();
             win.eval(r#"(()=>{const timer=setInterval(()=>{
@@ -1101,7 +1105,7 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
                 if(document.documentElement.dataset.theme!==system ||
                     !document.body.innerText.includes('SHA-256 verified')) return;
                 clearInterval(timer);
-                document.querySelector('footer button').click();
+                window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
             },100)})()"#)?;
         }
         while present("complete-2") || present("complete-3") {

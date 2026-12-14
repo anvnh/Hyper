@@ -11,9 +11,7 @@ function CompletionWindow() {
   const { file, show, pending, error, run } = useCompletion();
   const extension = file?.name.split(".").slice(1).at(-1) ?? "";
   return (
-    <main className="transfer-window" onKeyDown={e => {
-      if (e.key === "Escape") void run("close");
-    }}>
+    <main className="transfer-window">
       <div className="flex-1 p-5 space-y-4">
         {file ? <>
           <header className="flex items-center gap-3">
