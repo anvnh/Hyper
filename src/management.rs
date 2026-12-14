@@ -10,11 +10,39 @@ pub fn default_folder(db: &Connection) -> R<Option<PathBuf>> {
     Ok(path.map(PathBuf::from))
 }
 
-pub fn directory(input: &str) -> R<PathBuf> {
+pub fn directory_path(input: &str) -> R<PathBuf> {
     let path = PathBuf::from(input.trim());
     ensure!(path.is_absolute(), "Choose an absolute destination folder");
-    fs::create_dir_all(&path).context("Cannot create the download folder")?;
+    let mut probe = Some(path.as_path());
+    while let Some(cur) = probe {
+        match fs::metadata(cur) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_dir(),
+                    if cur == path {
+                        "The destination must be a folder"
+                    } else {
+                        "Cannot create the download folder"
+                    }
+                );
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => probe = cur.parent(),
+            Err(e) => return Err(e).context("Cannot create the download folder"),
+        }
+    }
+    Ok(path)
+}
+
+pub fn ensure_directory(path: &Path) -> R<()> {
+    fs::create_dir_all(path).context("Cannot create the download folder")?;
     ensure!(path.is_dir(), "The destination must be a folder");
+    Ok(())
+}
+
+pub fn directory(input: &str) -> R<PathBuf> {
+    let path = directory_path(input)?;
+    ensure_directory(&path)?;
     Ok(path)
 }
 

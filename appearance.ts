@@ -6,6 +6,7 @@ type Appearance = { theme: Options["theme"]; dialog: boolean };
 const system = matchMedia("(prefers-color-scheme: dark)");
 const listeners = new Set<() => void>();
 let current: Appearance = { theme: "system", dialog: true };
+let version = 0;
 
 function apply() {
   document.documentElement.dataset.theme = current.theme === "system"
@@ -17,6 +18,7 @@ function apply() {
 // removes its channel on window destruction and replaces it on reload.
 const events = new Channel<Appearance>();
 events.onmessage = next => {
+  version += 1;
   current = next;
   apply();
   listeners.forEach(listener => listener());
@@ -29,3 +31,5 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 export const useShowDialog = () => useSyncExternalStore(subscribe, () => current.dialog);
+export const appearanceState = () => ({ dialog: current.dialog, version });
+export { subscribe as subscribeAppearance };

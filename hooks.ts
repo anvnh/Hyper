@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { action, capture, subscribe, subscribeProgress } from "./api";
-import { useShowDialog } from "./appearance";
-import { changes, validate, type Preferences, type Snapshot } from "./preferences";
+import * as appearance from "./appearance";
+import { changes, merge, subtract, validate, type Preferences, type Snapshot } from "./preferences";
 import type { Completion } from "./types";
 import type { DownloadChoice, DownloadOffer, FileDetails, Model, Progress } from "./types";
 
@@ -62,31 +62,88 @@ export function useHistory(tab: number, query: string, warn: (error: string) => 
   return { data, call, navigate };
 }
 
+const readAppearance = () => (appearance as {
+  appearanceState?: () => { dialog: boolean; version: number };
+}).appearanceState?.();
+const subscribeAppearance = (appearance as {
+  subscribeAppearance?: (listener: () => void) => () => void;
+}).subscribeAppearance;
+
 export function useSettings() {
-  const [data, setData] = useState<Snapshot>();
-  const [draft, setDraft] = useState<Preferences>();
+  const [state, setState] = useState<{ data?: Snapshot; draft?: Preferences }>({});
+  const { data, draft } = state;
   const [error, warn] = useState("");
   const [problem, setProblem] = useState("");
   const [prompt, ask] = useState<"discard" | "restore">();
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
-  const dialog = useShowDialog();
-  const load = useCallback(async () => {
-    warn("");
-    try {
-      const snapshot = await action<Snapshot>("preferences");
-      setData(snapshot);
-      setDraft(snapshot.current);
-    } catch (e) { warn(String(e)); }
+  const dialog = appearance.useShowDialog();
+  const live = readAppearance();
+  const dialogRef = useRef(live ? live.dialog : dialog);
+  const dialogSeq = useRef(live ? live.version : 0);
+  const loadSeq = useRef(0);
+  if (!live && dialogRef.current !== dialog) {
+    dialogRef.current = dialog;
+    dialogSeq.current += 1;
+  }
+
+  const applyDialog = useCallback((nextDialog: boolean) => {
+    setState(prev => {
+      if (!prev.data || !prev.draft) return prev;
+      const prevDialog = prev.data.current.notifications.dialog;
+      if (prevDialog === nextDialog) return prev;
+      const keepDraft = prev.draft.notifications.dialog !== prevDialog;
+      return {
+        data: {
+          ...prev.data,
+          current: {
+            ...prev.data.current,
+            notifications: { ...prev.data.current.notifications, dialog: nextDialog },
+          },
+        },
+        draft: keepDraft ? prev.draft : {
+          ...prev.draft,
+          notifications: { ...prev.draft.notifications, dialog: nextDialog },
+        },
+      };
+    });
   }, []);
-  useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (!subscribeAppearance) return;
+    const sync = () => {
+      const next = readAppearance();
+      if (!next || next.version === dialogSeq.current) return;
+      dialogRef.current = next.dialog;
+      dialogSeq.current = next.version;
+      applyDialog(next.dialog);
+    };
+    sync();
+    return subscribeAppearance(sync);
+  }, [applyDialog]);
 
   // Only the dialog checkbox can change in another notification window.
   useEffect(() => {
-    setData(old => old && ({ ...old, current: { ...old.current,
-      notifications: { ...old.current.notifications, dialog } } }));
-    setDraft(old => old && ({ ...old, notifications: { ...old.notifications, dialog } }));
-  }, [dialog]);
+    if (readAppearance()) return;
+    applyDialog(dialog);
+  }, [dialog, applyDialog]);
+
+  const load = useCallback(async () => {
+    const id = ++loadSeq.current;
+    const seqAtStart = dialogSeq.current;
+    warn("");
+    try {
+      const snapshot = await action<Snapshot>("preferences");
+      if (id !== loadSeq.current) return;
+      const current = dialogSeq.current !== seqAtStart
+        ? { ...snapshot.current, notifications: { ...snapshot.current.notifications, dialog: dialogRef.current } }
+        : snapshot.current;
+      setState({ data: { ...snapshot, current }, draft: current });
+    } catch (e) {
+      if (id === loadSeq.current) warn(String(e));
+    }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
 
   const patch = data && draft ? changes(data.current, draft) : {};
   const dirty = Object.keys(patch).length > 0;
@@ -96,7 +153,7 @@ export function useSettings() {
   function edit(next: Preferences) {
     warn("");
     setProblem("");
-    setDraft(next);
+    setState(prev => prev.data ? { ...prev, draft: next } : prev);
   }
   const close = useCallback(async () => {
     try { await action("close"); } catch (e) { warn(String(e)); }
@@ -117,7 +174,7 @@ export function useSettings() {
   }, [dirty, prompt, close]);
 
   async function save(exit: boolean, focus: (key: string) => void) {
-    if (!data || busy.current) return;
+    if (!data || !draft || busy.current) return;
     if (!dirty) return exit ? close() : undefined;
     const invalid = Object.keys(errors).find(key => key !== problem);
     if (invalid) return focus(invalid);
@@ -125,10 +182,21 @@ export function useSettings() {
     setPending(true);
     warn("");
     setProblem("");
+    const seqAtStart = dialogSeq.current;
+    const sentPatch = patch;
     try {
-      const current = await action<Preferences>("settings", patch);
-      setData({ ...data, current });
-      setDraft(current);
+      const current = await action<Preferences>("settings", sentPatch);
+      const baseline = dialogSeq.current !== seqAtStart
+        ? { ...current, notifications: { ...current.notifications, dialog: dialogRef.current } }
+        : current;
+      setState(prev => {
+        if (!prev.data || !prev.draft) return prev;
+        const remaining = subtract(changes(prev.data.current, prev.draft), sentPatch);
+        return {
+          data: { ...prev.data, current: baseline },
+          draft: merge(baseline, remaining),
+        };
+      });
       if (exit) await close();
     } catch (e) {
       const message = String(e);
@@ -154,7 +222,7 @@ export function useCompletion() {
   const [error, warn] = useState("");
   const [pending, setPending] = useState(false);
   const busy = useRef(false);
-  const show = useShowDialog();
+  const show = appearance.useShowDialog();
   useEffect(() => {
     let live = true;
     action<Completion>("completion").then(data => {

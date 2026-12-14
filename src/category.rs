@@ -52,7 +52,7 @@ pub fn folders(db: &Connection) -> R<Folders> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-type Edits = BTreeMap<String, Option<PathBuf>>;
+pub type Edits = BTreeMap<String, Option<PathBuf>>;
 
 pub fn validate(value: &Value) -> R<Edits> {
     let mut paths = Edits::new();
@@ -61,11 +61,20 @@ pub fn validate(value: &Value) -> R<Edits> {
         let folder = if path.trim().is_empty() {
             None
         } else {
-            Some(management::directory(&path).with_context(|| format!("categories.{key}"))?)
+            Some(management::directory_path(&path).with_context(|| format!("categories.{key}"))?)
         };
         paths.insert(key, folder);
     }
     Ok(paths)
+}
+
+pub fn ensure(paths: &Edits) -> R<()> {
+    for (key, path) in paths {
+        if let Some(path) = path {
+            management::ensure_directory(path).with_context(|| format!("categories.{key}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn save(tx: &Connection, paths: Edits) -> R<()> {

@@ -24,12 +24,14 @@ export const limits = {
 } as const;
 export const timeouts = [30, 60, 120, 300, 0];
 
+const groups = new Set(["categories", "notifications", "progress"]);
+
 export function changes(base: Preferences, draft: Preferences) {
   const patch: Record<string, unknown> = {};
   for (const key of Object.keys(draft) as (keyof Preferences)[]) {
-    if (key === "categories" || key === "notifications" || key === "progress") {
-      const before: Record<string, string | boolean> = base[key];
-      const after: Record<string, string | boolean> = draft[key];
+    if (groups.has(key)) {
+      const before = base[key] as Record<string, string | boolean>;
+      const after = draft[key] as Record<string, string | boolean>;
       const edits: typeof before = {};
       for (const name of Object.keys({ ...before, ...after })) {
         if ((before[name] ?? "") !== (after[name] ?? "")) edits[name] = after[name] ?? "";
@@ -38,6 +40,34 @@ export function changes(base: Preferences, draft: Preferences) {
     } else if (draft[key] !== base[key]) patch[key] = draft[key];
   }
   return patch;
+}
+
+export function merge(base: Preferences, patch: Record<string, unknown>): Preferences {
+  const next: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    next[key] = groups.has(key)
+      ? { ...(base[key as keyof Preferences] as Record<string, unknown>), ...(value as Record<string, unknown>) }
+      : value;
+  }
+  return next as Preferences;
+}
+
+export function subtract(dirty: Record<string, unknown>, sent: Record<string, unknown>) {
+  const remaining: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(dirty)) {
+    if (groups.has(key)) {
+      const cur = value as Record<string, unknown>;
+      const prev = (sent[key] ?? {}) as Record<string, unknown>;
+      const kept: Record<string, unknown> = {};
+      for (const [name, item] of Object.entries(cur)) {
+        if (!(name in prev) || prev[name] !== item) kept[name] = item;
+      }
+      if (Object.keys(kept).length) remaining[key] = kept;
+    } else if (!(key in sent) || sent[key] !== value) {
+      remaining[key] = value;
+    }
+  }
+  return remaining;
 }
 
 export function validate(draft: Preferences, os: string) {

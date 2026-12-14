@@ -96,7 +96,7 @@ pub fn apply(s: &Shared, changes: Value) -> R<Value> {
         .transpose()?;
     let folder = patch
         .get("directory")
-        .map(|v| management::directory(v.as_str().context("Expected a folder")?))
+        .map(|v| management::directory_path(v.as_str().context("Expected a folder")?))
         .transpose()
         .context("directory")?;
     let categories = patch
@@ -126,11 +126,11 @@ pub fn apply(s: &Shared, changes: Value) -> R<Value> {
         cfg.client()?
     };
     cfg.save(&tx)?;
-    if let Some(paths) = categories {
-        category::save(&tx, paths)?;
+    if let Some(paths) = &categories {
+        category::save(&tx, paths.clone())?;
         next["categories"] = json!(category::folders(&tx)?);
     }
-    if let Some(path) = folder {
+    if let Some(path) = &folder {
         tx.execute(
             "INSERT OR REPLACE INTO destination(id,path) VALUES(1,?)",
             [path.to_string_lossy().as_ref()],
@@ -139,6 +139,13 @@ pub fn apply(s: &Shared, changes: Value) -> R<Value> {
     }
     if let Some(n) = rate {
         tx.execute("UPDATE prefs SET rate=?", [n])?;
+    }
+    // Create folders only after validation and SQL writes succeed; an OS failure on a later folder or commit cannot roll back folders already created.
+    if let Some(path) = &folder {
+        management::ensure_directory(path).context("directory")?;
+    }
+    if let Some(paths) = &categories {
+        category::ensure(paths)?;
     }
     tx.commit()?;
     *s.config.lock().unwrap() = (cfg, client);
@@ -330,6 +337,68 @@ mod tests {
             .unwrap()
             .execute_batch("DROP TRIGGER fail_rate")?;
         assert_eq!(apply(&s, patch)?["rate"], 42);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_settings_do_not_create_directories() -> R<()> {
+        let tmp = tempfile::tempdir()?;
+        let s = App::new(
+            database(tmp.path().join("profile.sqlite"))?,
+            tmp.path().into(),
+            0,
+            None,
+        )?;
+        let missing_dir = tmp.path().join("should_not_exist");
+        let missing_cat = tmp.path().join("cat_should_not_exist");
+        let existing_file = tmp.path().join("existing_file");
+        std::fs::write(&existing_file, b"file")?;
+
+        for invalid in [
+            json!({"maximum": 7, "directory": missing_dir}),
+            json!({"rate": 10_000_001, "directory": missing_dir}),
+            json!({"unknown_setting": true, "directory": missing_dir}),
+            json!({"notifications": {"unknown": true}, "directory": missing_dir}),
+            json!({"notifications": {"dialog": 1}, "directory": missing_dir}),
+            json!({"directory": missing_dir, "categories": {"Music": missing_cat, "Unknown": tmp.path().join("other")}}),
+            json!({"directory": missing_dir, "categories": {"Music": missing_cat, "Video": "relative"}}),
+            json!({"directory": missing_dir, "categories": {"Music": existing_file}}),
+            json!({"directory": existing_file.join("child"), "categories": {"Music": missing_cat}}),
+        ] {
+            assert!(
+                apply(&s, invalid.clone()).is_err(),
+                "expected failure for {invalid}"
+            );
+            assert!(
+                !missing_dir.exists(),
+                "directory created for invalid {invalid}"
+            );
+            assert!(
+                !missing_cat.exists(),
+                "category created for invalid {invalid}"
+            );
+        }
+        assert_eq!(values(&s, &s.db.lock().unwrap())?, defaults(&s));
+        assert_eq!(s.config.lock().unwrap().0, Settings::default());
+
+        s.db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_tx BEFORE UPDATE ON prefs BEGIN SELECT RAISE(ABORT,'failed'); END;",
+        )?;
+        assert!(apply(&s, json!({"rate": 99, "directory": missing_dir})).is_err());
+        assert!(!missing_dir.exists());
+        assert_eq!(values(&s, &s.db.lock().unwrap())?, defaults(&s));
+        assert_eq!(s.rate.get(), 0);
+        s.db.lock().unwrap().execute_batch("DROP TRIGGER fail_tx")?;
+
+        let applied = apply(
+            &s,
+            json!({"rate": 99, "directory": missing_dir, "categories": {"Music": missing_cat}}),
+        )?;
+        assert!(missing_dir.is_dir());
+        assert!(missing_cat.is_dir());
+        assert_eq!(applied["rate"], 99);
+        assert_eq!(applied["directory"], json!(missing_dir));
+        assert_eq!(applied["categories"]["Music"], json!(missing_cat));
         Ok(())
     }
 }
