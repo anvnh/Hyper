@@ -4,6 +4,7 @@ import { action } from "./api";
 import { useHistory } from "./hooks";
 import type { Job, Menu } from "./types";
 import { Directory, Confirm, RefreshLink } from "./dialogs";
+import { BatchDialog } from "./BatchDialog";
 import { TransferRow } from "./TransferRow";
 import { speedText, busy, canPause, canResume, canCancel, needsConfirmation, tabs } from "./utils";
 import {
@@ -25,12 +26,14 @@ import {
   ChevronDown,
   AlertCircle,
   ListOrdered,
+  ListPlus,
 } from "lucide-react";
 import { Button } from "./button";
 // @ts-ignore CSS is loaded by the bundler; TypeScript has no declaration for it.
 import "./style.css";
 const hyperIcon = new URL("./icons/hyper.svg", import.meta.url).href;
 function App() {
+  const [batch, showBatch] = useState(false);
   const [refresh,editLink]=useState<Job|null>(null);
   const [expanded, expand] = useState(false);
   const [rename, setRename] = useState(""),
@@ -179,6 +182,16 @@ function App() {
   }
   return (
     <div className="flex min-h-screen">
+      {batch && <BatchDialog queues={data.queues} close={() => showBatch(false)} added={count => {
+        showBatch(false);
+        select(0);
+        search("");
+        mark([]);
+        navigate(0);
+        warn("");
+        tell(count === 1 ? "1 download added" : count + " downloads added");
+        void call();
+      }} />}
       {refresh&&<RefreshLink job={refresh} error={error} save={arg=>call("refresh",arg)} close={()=>{editLink(null);warn("")}}/>}
       {confirm && (
         <Confirm
@@ -363,9 +376,9 @@ function App() {
             }
           }}
         >
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-2">
             <input
-              className="flex-1"
+              className="flex-1 min-w-[145px]"
               placeholder="Paste a download link"
               type="url"
               required
@@ -375,6 +388,12 @@ function App() {
             <Button>
               <Plus />
               {at ? "Schedule" : "Add download"}
+            </Button>
+            <Button type="button" variant="outline" onClick={() => {
+              if (batch) document.getElementById("batch-title")?.focus();
+              else showBatch(true);
+            }}>
+              <ListPlus />Batch downloads
             </Button>
           </div>
           <div className="mt-3 flex flex-wrap gap-2 items-center text-muted text-xs">

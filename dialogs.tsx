@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Folder } from "lucide-react";
 import { Button } from "./button";
 import { chooseDirectory } from "./api";
@@ -15,6 +15,8 @@ export function Directory({
   label?: string;
 }) {
   const [error, fail] = useState("");
+  const picker = useRef(0);
+  useEffect(() => () => { ++picker.current; }, []);
   return (
     <div className="min-w-0">
       <div className="flex items-center gap-2">
@@ -23,7 +25,7 @@ export function Directory({
           className="w-full text-sm"
           value={value}
           placeholder={placeholder}
-          onChange={(e) => change(e.target.value)}
+          onChange={(e) => { ++picker.current; change(e.target.value); }}
         />
         <Button
           type="button"
@@ -32,12 +34,14 @@ export function Directory({
           title="Choose folder"
           aria-label={"Choose folder for " + label}
           onClick={async () => {
+            const id = ++picker.current;
             try {
               const folder = await chooseDirectory();
+              if (id !== picker.current) return;
               if (folder) change(folder);
               fail("");
             } catch (e) {
-              fail(String(e));
+              if (id === picker.current) fail(String(e));
             }
           }}
         >

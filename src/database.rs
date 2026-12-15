@@ -48,9 +48,9 @@ pub(super) fn selected(db: &Connection, condition: &str) -> R<Vec<Job>> {
 }
 
 pub(super) fn save(db: &Connection, j: &Job) -> R<()> {
-    let n = db.execute(
-        "UPDATE jobs SET data=?1,state=?3,due=?4,rev=rev+1 WHERE id=?2",
-        rusqlite::params![
+    let n = db
+        .prepare_cached("UPDATE jobs SET data=?1,state=?3,due=?4,rev=rev+1 WHERE id=?2")?
+        .execute(rusqlite::params![
             vault::encode(db, j)?,
             j.id,
             if j.status.starts_with("Failed") {
@@ -59,8 +59,7 @@ pub(super) fn save(db: &Connection, j: &Job) -> R<()> {
                 &j.status
             },
             j.at
-        ],
-    )?;
+        ])?;
     anyhow::ensure!(n == 1, "Missing download record");
     Ok(())
 }
@@ -103,9 +102,21 @@ pub(super) fn insert(
     rename: &str,
     directory: Option<PathBuf>,
 ) -> R<i64> {
+    let mut job = prepare_job(url, rename)?;
+    job.directory = match directory {
+        Some(path) => Some(path),
+        None => category::folders(tx)?
+            .remove(&job.category)
+            .or(management::default_folder(tx)?),
+    };
+    job.status = if review { "Review" } else { "Queued" }.into();
+    job.at = at;
+    job.queue = queue.into();
+    insert_job(tx, job)
+}
+
+pub(super) fn prepare_job(url: &str, rename: &str) -> R<Job> {
     anyhow::ensure!(valid(url), "Enter an HTTP or HTTPS link");
-    tx.execute("INSERT INTO jobs(data) VALUES('')", [])?;
-    let id = tx.last_insert_rowid();
     let raw = reqwest::Url::parse(url)?;
     let custom_name = !rename.trim().is_empty();
     let name = if custom_name {
@@ -118,29 +129,24 @@ pub(super) fn insert(
         management::filename(&percent_encoding::percent_decode_str(tail).decode_utf8_lossy())
             .unwrap_or_else(|_| "download".into())
     };
-    let category = category::detect(&name);
-    let directory = match directory {
-        Some(path) => Some(path),
-        None => category::folders(tx)?
-            .remove(category)
-            .or(management::default_folder(tx)?),
-    };
-    let partial_key = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
-    let job = Job {
-        id,
+    Ok(Job {
         url: url.into(),
+        category: category::detect(&name).into(),
         name,
-        directory,
         custom_name,
-        partial_key,
-        status: if review { "Review" } else { "Queued" }.into(),
-        at,
-        queue: queue.into(),
-        category: category.into(),
         ..Default::default()
-    };
+    })
+}
+
+pub(super) fn insert_job(tx: &Connection, mut job: Job) -> R<i64> {
+    tx.prepare_cached("INSERT INTO jobs(data) VALUES('')")?
+        .execute([])?;
+    job.id = tx.last_insert_rowid();
+    job.partial_key = tx
+        .prepare_cached("SELECT lower(hex(randomblob(16)))")?
+        .query_row([], |row| row.get(0))?;
     save(tx, &job)?;
-    Ok(id)
+    Ok(job.id)
 }
 
 pub(super) fn database(path: PathBuf) -> R<Connection> {

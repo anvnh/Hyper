@@ -138,6 +138,8 @@ fn main() {
         "progress.tsx",
         "frontend/progress.html",
         "ui.tsx",
+        "batch.ts",
+        "BatchDialog.tsx",
         "hooks.ts",
         "dialogs.tsx",
         "TransferRow.tsx",

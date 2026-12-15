@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod appearance;
+mod batch;
 mod bridge;
 mod category;
 mod completion;
@@ -127,6 +128,7 @@ impl std::ops::Deref for Worker {
 }
 struct App {
     db: Mutex<Connection>,
+    batch: Mutex<Option<batch::Review>>,
     folder: PathBuf,
     rate: network::Limiter,
     windows: windows::Windows,
@@ -167,6 +169,7 @@ impl App {
             completions: Mutex::default(),
             appearance: Default::default(),
             db: Mutex::new(db),
+            batch: Mutex::default(),
             folder,
             rate: network::Limiter::new(rate),
             shot,

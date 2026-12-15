@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { action, capture, subscribe, subscribeProgress } from "./api";
+import { batchTime, oversized, parseLinks, queueValid, type BatchRow, type BatchPreview } from "./batch";
 import { getAppearance, useAppearance, useShowDialog } from "./appearance";
 import { changes, merge, subtract, validate, type Applied, type Preferences, type Snapshot } from "./preferences";
 import type { Completion } from "./types";
@@ -60,6 +61,106 @@ export function useHistory(tab: number, query: string, warn: (error: string) => 
     }
   }, [load, warn]);
   return { data, call, navigate };
+}
+
+export function useBatch(added: (count: number) => void) {
+  const [step, go] = useState<1 | 2 | 3>(1);
+  const [input, setInput] = useState(() => parseLinks(""));
+  const [rows, setRows] = useState<BatchRow[]>([]);
+  const [preview, setPreview] = useState<BatchPreview>();
+  const [common, setCommon] = useState(false);
+  const [directory, setDirectory] = useState("");
+  const [queue, setQueue] = useState("Main");
+  const [start, setStart] = useState("now");
+  const [date, setDate] = useState("");
+  const [error, warn] = useState("");
+  const [pending, setPending] = useState(false);
+  const [uncertain, setUncertain] = useState(false);
+  const busy = useRef(false);
+  const selected = rows.filter(row => row.selected);
+
+  function edit(text: string) {
+    if (oversized(text)) return warn("Enter at most 1 MiB of links. The edit was rejected.");
+    warn("");
+    setInput(parseLinks(text));
+  }
+  function removeInvalid() {
+    const valid = new Set(input.links.map(link => link.url));
+    edit(input.text.split("\n").map(line => valid.has(line.trim()) ? line : "").join("\n"));
+  }
+  const update = useCallback((url: string, patch: Partial<Pick<BatchRow, "selected" | "name">>) => {
+    warn("");
+    setRows(old => old.map(row => row.url === url ? { ...row, ...patch } : row));
+  }, []);
+  const remove = useCallback((url: string) => {
+    warn("");
+    setInput(old => parseLinks(old.text.split("\n").map(line => line.trim() === url ? "" : line).join("\n")));
+    setRows(old => old.filter(row => row.url !== url));
+  }, []);
+  function selectAll(selected: boolean) {
+    warn("");
+    setRows(old => old.map(row => ({ ...row, selected })));
+  }
+  function back() {
+    warn("");
+    go(step === 3 ? 2 : 1);
+  }
+  async function next(paste = false) {
+    if (busy.current || uncertain || input.error || (!paste && !input.links.length)) return;
+    busy.current = true;
+    setPending(true);
+    warn("");
+    try {
+      if (paste) {
+        const text = await action<string>("pasteBatch");
+        edit(input.text ? input.text + "\n" + text : text);
+        return;
+      }
+      if (step === 1) {
+        const result = await action<BatchPreview>("previewBatch",
+          input.links.map(({ line, url }) => ({ line, url })));
+        setPreview(result);
+        setRows(old => {
+          const previous = new Map(old.map(row => [row.url, row]));
+          return input.links.map((link, i) => {
+            const saved = previous.get(link.url);
+            return { ...link, suggestion: result.names[i], selected: saved?.selected ?? true, name: saved?.name ?? "" };
+          });
+        });
+        go(2);
+        return;
+      }
+      if (!selected.length || input.invalid || !preview) return;
+      const entries = selected.map(({ line, url, name }) => ({ line, url, name: name || undefined }));
+      if (step === 2) {
+        // Validate overrides and show the exact names and routing before committing.
+        setPreview(await action<BatchPreview>("previewBatch", entries));
+        go(3);
+        return;
+      }
+      const at = start === "schedule" ? batchTime(date) : 0;
+      if (start === "schedule" && !at) return warn("Choose a future local date and time.");
+      if (!queueValid(queue)) return warn("Enter a queue name of up to 128 bytes.");
+      if (common && !directory.trim()) return warn("Choose a common destination folder.");
+      const result = await action<{ count?: number; error?: string }>("addBatch", {
+        entries, ticket: preview.ticket, queue, start, at, directory: common ? directory : null,
+      });
+      if (result?.error) return warn(result.error);
+      if (result?.count !== entries.length) throw Error();
+      added(result.count);
+    } catch (e) {
+      if (step === 3) {
+        setUncertain(true);
+        warn("Could not confirm submission. Check download history before adding these links again.");
+      } else warn(String(e));
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+  return { step, input, edit, removeInvalid, rows, preview, selected, selectAll, update, remove,
+    common, setCommon, directory, setDirectory, queue, setQueue, start, setStart, date, setDate,
+    pending, busy, error, uncertain, back, next };
 }
 
 export function useSettings() {

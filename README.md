@@ -25,6 +25,14 @@ Cancelling a download or removing unfinished downloads from history asks for con
 
 Hyper limits each segmented download to 65,536 segments to bound memory use. This also applies when reopening saved segments. If a plan exceeds that limit, the download fails and Hyper keeps its partial file.
 
+## Batch downloads
+
+1. Choose **Batch downloads** beside **Add download**. Paste one HTTP or HTTPS URL per line or click **Paste from clipboard** to append links. The limit is 500 unique valid links and 1 MiB of UTF-8 input. Blank lines and surrounding whitespace are ignored. Correct invalid lines or choose **Remove invalid**. The first copy of each exact link wins. Different query strings remain separate, even for identical filenames. History is never merged.
+2. Choose **Review downloads**. Select, deselect or remove files. The line number and source site identify each entry without showing private query parameters. Type an override to fix a filename or leave it blank to allow the server to supply one. Review makes no network requests. Size and type remain unknown until transfer.
+3. Choose **Configure**. **Category folders** uses the proposed or edited extension and falls back to the default folder. **Common destination** overrides every folder. Check the displayed paths, which stay assigned even if Settings changes. Pick or type a queue (initially **Main**). **Start now** uses the normal concurrency limits. **Download later** saves paused jobs for Resume. **Schedule** takes a future local date and time and survives restart.
+
+Choose **Add** with the selected count to confirm. Hyper saves all selected jobs in one encrypted history transaction. A failed submission adds no jobs, although newly created folders may remain. If the reply is lost, check history before submitting another batch. Existing files are kept and colliding names receive numbered suffixes.
+
 ## Settings
 
 Choose **Settings** in the sidebar to open the resizable Settings window. Choosing it again brings the same window forward. **General** summarizes the draft. **Downloads** controls the default folder, global speed and simultaneous transfers. **Connection** covers parallel requests, timeouts and retries. **Browser Integration** shows host registration at startup and the offer timeout. **Categories** routes new files by extension. **Progress Windows**, **Notifications** and **Appearance** control window behavior, alerts and theme. **About** lists the version, platform, project link and icon credits.
@@ -68,5 +76,14 @@ Run the debug binary with `--test-confirmation-windows` to exercise simultaneous
 Run `npm run test:browser` for simulated extension APIs, then `cargo fmt --check`, `cargo check`, `cargo clippy`, `cargo test` and `cargo build --release`. Run the debug binary with `--screenshot check.png` for isolated loopback checks, migration tests and a window capture. See BENCHMARK.md for measurement details and limitations.
 
 To exercise the desktop in isolation, run a debug build with `--test-progress-windows`. It uses a temporary history and download directory and skips the tray and browser registration. On Windows, use a separate `WEBVIEW2_USER_DATA_FOLDER` for a parallel test session to avoid a runtime conflict with an existing instance. Add two test downloads, close and reopen their windows, pause one, and confirm the other continues. Check the speed limit, the cancel confirmation, and the completed-file actions. Use disposable test files only.
+
+The **--test-confirmation-windows** check also submits two loopback downloads through the batch dialog, including validation, selection, back navigation, double submission prevention and simultaneous completions.
+
+### Manual batch check
+
+1. Use a disposable OS account and the normal desktop build so history survives restart. In a temporary directory containing only a large test file named `sample.bin`, run `python -m http.server 8765 --bind 127.0.0.1`. Set concurrency to two, enable progress and completion windows, and set a low speed limit so transfers stay visible.
+2. Open **Batch downloads**. Paste `http://127.0.0.1:8765/sample.bin?n=1` twice, then separate lines for the same path with `?n=2`, `?n=3`, `?n=4` and `bad-link`. Expect four distinct links, one duplicate and one invalid line. Remove invalid lines. Check deselect, select all, rename and back navigation. Clear the override. The server should still have no requests.
+3. Pick a fresh common folder and a queue, then **Start now**. Check that at most two jobs run together. Clear the speed limit. Verify four distinct files with matching checksums, numbered names and at most three completion windows. Close one to see the waiting completion. Reopen a completed transfer from history.
+4. Submit two links with **Download later** and category folders. Resume just one. Schedule another batch several minutes ahead. Change the default folder, quit through the tray and reopen Hyper. Verify the untouched paused job, queue, original destinations and scheduled start. Repeat the dialog review under Light, Dark and System, including keyboard navigation at minimum window size.
 
 For live acceptance tests use separate browser profiles and an authorized test site. Check successful GET, POST, redirects, session and one-use downloads, an offline host, duplicate offers and browser restarts before and after approval. Verify exactly one saved file and compare its SHA-256 against the source on each platform. Simulated tests cannot verify real browser event timing or OS registration.

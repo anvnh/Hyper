@@ -241,11 +241,7 @@ pub fn decide(s: &Shared, id: i64, value: Value) -> R<()> {
     );
     if answer.accepted() {
         answer.name = management::filename(&answer.name)?;
-        answer.queue = answer.queue.trim().to_owned();
-        ensure!(
-            (1..=128).contains(&answer.queue.len()) && !answer.queue.chars().any(char::is_control),
-            "Enter a queue name of up to 128 bytes"
-        );
+        answer.queue = management::queue(&answer.queue)?.to_owned();
         ensure!(category::known(&answer.category), "Choose a category");
         answer.directory =
             management::directory(answer.directory.to_str().context("Invalid folder")?)?;

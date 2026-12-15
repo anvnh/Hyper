@@ -46,6 +46,15 @@ pub fn directory(input: &str) -> R<PathBuf> {
     Ok(path)
 }
 
+pub fn queue(raw: &str) -> R<&str> {
+    let name = raw.trim();
+    ensure!(
+        (1..=128).contains(&name.len()) && !name.chars().any(char::is_control),
+        "Enter a queue name of up to 128 bytes"
+    );
+    Ok(name)
+}
+
 pub fn filename(raw: &str) -> R<String> {
     let name = raw.trim().trim_end_matches([' ', '.']);
     let stem = name
@@ -58,8 +67,8 @@ pub fn filename(raw: &str) -> R<String> {
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.len() == 4
-        && stem.as_bytes()[3].is_ascii_digit();
+        && stem.chars().count() == 4
+        && stem.ends_with(|c: char| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'));
     ensure!(
         !name.is_empty()
             && !reserved

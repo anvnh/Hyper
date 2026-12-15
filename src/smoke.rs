@@ -166,6 +166,95 @@ async fn segmented_restart() {
     exercise().await.unwrap();
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn batch_transfers() -> R<()> {
+    let root = tempfile::tempdir()?;
+    let s = open(root.path())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let site = format!("http://{}", listener.local_addr()?);
+    ipc::handle(&s, "settings", json!({"concurrent":2,"origin":1,"rate":1}))?;
+    let submit = |start: &str, at: u64, ids: &[usize]| -> R<()> {
+        let entries: Vec<_> = ids
+            .iter()
+            .map(|&line| {
+                json!({
+                    "line":line, "url":format!("{site}/same?file={line}"),
+                    "name":(line == 6).then_some("custom")
+                })
+            })
+            .collect();
+        let review = ipc::handle(&s, "previewBatch", json!(entries))?;
+        let result = ipc::handle(
+            &s,
+            "addBatch",
+            json!({
+                "entries":entries, "ticket":review["ticket"], "start":start, "at":at, "queue":"Main"
+            }),
+        )?;
+        ensure!(result["count"] == entries.len());
+        Ok(())
+    };
+    submit("later", 0, &[1, 2])?;
+    let worker = tokio::spawn(run(s.clone()));
+    ensure!(timeout(Duration::from_millis(150), listener.accept())
+        .await
+        .is_err());
+    ensure!(std::fs::read_dir(&s.folder)?.next().is_none());
+    ipc::handle(&s, "resume", json!(1))?;
+    let (first, request) = timeout(Duration::from_secs(4), receive(&listener)).await??;
+    ensure!(request.starts_with("get /same?file=1 "));
+    submit("now", 0, &[3, 4, 5, 6])?;
+    status(&s, 3, "Downloading").await?;
+    ensure!(s.active.lock().unwrap().len() == 2);
+    ensure!(read(&s.db.lock().unwrap(), 4)?.status == "Queued");
+    ensure!(timeout(Duration::from_millis(150), listener.accept())
+        .await
+        .is_err());
+    ipc::handle(&s, "pause", json!(3))?;
+    status(&s, 3, "Paused").await?;
+    status(&s, 4, "Downloading").await?;
+    ipc::handle(&s, "cancel", json!(5))?;
+    ensure!(read(&s.db.lock().unwrap(), 5)?.status == "Cancelled");
+    ensure!(read(&s.db.lock().unwrap(), 1)?.status == "Downloading");
+    let original = s.folder.join("server.txt");
+    std::fs::write(&original, b"keep")?;
+    async fn respond(mut stream: TcpStream) -> R<()> {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=server.txt\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n").await?;
+        stream.write_all(&[42; 1024]).await?;
+        Ok(())
+    }
+    let start = tokio::time::Instant::now();
+    respond(first).await?;
+    for id in [4, 6] {
+        let (next, request) = timeout(Duration::from_secs(5), receive(&listener)).await??;
+        ensure!(request.starts_with(&format!("get /same?file={id} ")));
+        respond(next).await?;
+    }
+    let mut names = Vec::new();
+    for id in [1, 4, 6] {
+        let job = status(&s, id, "Complete").await?;
+        ensure!(job.digest == digest(&[42; 1024]));
+        ensure!(std::fs::read(job.destination(&s.folder)?)? == [42; 1024]);
+        names.push(job.name);
+    }
+    ensure!(start.elapsed() >= Duration::from_millis(1700));
+    names.sort();
+    assert_eq!(names, ["custom", "server (1).txt", "server (2).txt"]);
+    ensure!(std::fs::read(original)? == b"keep");
+    ensure!(read(&s.db.lock().unwrap(), 2)?.status == "Paused");
+    ipc::handle(&s, "rate", json!(0))?;
+    let due = now() + 2;
+    submit("schedule", due, &[7])?;
+    let (stream, request) = timeout(Duration::from_secs(5), receive(&listener)).await??;
+    ensure!(now() >= due && request.starts_with("get /same?file=7 "));
+    respond(stream).await?;
+    status(&s, 7, "Complete").await?;
+    worker.abort();
+    let _ = worker.await;
+    Ok(())
+}
+
 async fn receive(listener: &TcpListener) -> R<(TcpStream, String)> {
     let (mut socket, _) = listener.accept().await?;
     let mut request = Vec::new();
@@ -1146,11 +1235,48 @@ pub async fn confirmation_windows(desktop: &tauri::AppHandle, s: &Shared) -> R<(
         next.theme = settings::Theme::System;
         ipc::handle(s, "settings", json!(next))?;
         ipc::handle(s, "rate", json!(0))?;
-        for id in [2, 3] {
-            ipc::handle(s, "add", json!({"url":format!("{site}/{id}.txt")}))?;
-        }
-        let (mut a, _) = receive(&listener).await?;
-        let (mut b, _) = receive(&listener).await?;
+        let main=desktop.get_webview_window("main").unwrap();
+        main.eval(r#"(async()=>{
+            const wait=()=>new Promise(r=>setTimeout(r,30));
+            const dialog=()=>document.querySelector('dialog[open]');
+            const button=text=>[...(dialog()||document).querySelectorAll('button')].find(b=>b.textContent===text);
+            const click=async text=>{
+                while(!button(text)||button(text).disabled)await wait();
+                button(text).click(); await wait();
+            };
+            await click('Batch downloads');
+            const enter=async value=>{
+                const input=dialog().querySelector('textarea');
+                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,value);
+                input.dispatchEvent(new Event('input',{bubbles:true})); await wait();
+            };
+            await enter(Array.from({length:500},(_,i)=>'SITE/'+i+'.zip').join('\n'));
+            await click('Review downloads');
+            await click('Configure');
+            while(!button('Add 500 downloads'))await wait();
+            if(dialog().querySelectorAll('ul li').length!==500)return;
+            await click('Cancel');
+            await click('Batch downloads');
+            if(dialog().querySelector('textarea').value)return;
+            await enter('SITE/2.txt?sig=private\nbad\nSITE/2.txt?sig=private\nSITE/3.txt');
+            if(!dialog().innerText.includes('1 invalid · 1 duplicate'))return;
+            await click('Remove invalid');
+            await click('Review downloads');
+            await click('Deselect all');
+            if(!button('Configure').disabled || dialog().innerText.includes('sig=private'))return;
+            await click('Select all');
+            await click('Edit links');
+            await click('Review downloads');
+            await click('Configure');
+            while(!button('Add 2 downloads'))await wait();
+            if(dialog().scrollWidth>dialog().clientWidth+1)return;
+            const submit=button('Add 2 downloads');
+            submit.click(); submit.click();
+        })()"#.replace("SITE",&site))?;
+        let (mut a, req_a) = receive(&listener).await?;
+        let (mut b, req_b) = receive(&listener).await?;
+        ensure!(req_a.starts_with("get ") && req_b.starts_with("get "));
+        ensure!(jobs(&s.db.lock().unwrap())?.len()==3);
         let present = |label: &str| desktop.get_webview_window(label).is_some();
         while !present("progress-2") || !present("progress-3") {
             sleep(Duration::from_millis(50)).await;

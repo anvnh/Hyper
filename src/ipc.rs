@@ -129,6 +129,19 @@ pub(super) fn handle(s: &Shared, op: &str, arg: Value) -> R<Value> {
             s.wake.notify_one();
         }
         "refresh" => bridge::refresh(s, arg)?,
+        "previewBatch" => return batch::preview(s, arg),
+        // Only a delivered reply can confirm rejection or commit.
+        "addBatch" => {
+            return Ok(match batch::add(s, arg) {
+                Ok(count) => json!({"count": count}),
+                Err(error) => json!({"error": format!("{error:#}")}),
+            })
+        }
+        "pasteBatch" => {
+            let text = arboard::Clipboard::new()?.get_text()?;
+            batch::check_size(text.len())?;
+            return Ok(json!(text));
+        }
         "add" => {
             let path = arg["directory"].as_str().unwrap_or("").trim();
             let directory = if path.is_empty() {

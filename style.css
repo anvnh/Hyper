@@ -91,9 +91,9 @@
 body { font: 14px 'Segoe UI', system-ui; color: var(--primary); background: var(--app) }
 dialog { color: var(--primary); background: var(--elevated) }
 dialog::backdrop { background: var(--scrim) }
-input, select, option { color: var(--primary); background: var(--input); accent-color: var(--accent) }
-input, select { border: 1px solid var(--input-border); padding: 9px 12px; border-radius: 8px; min-width: 0 }
-input::placeholder, small { color: var(--muted) }
+input, select, option, textarea { color: var(--primary); background: var(--input); accent-color: var(--accent) }
+input, select, textarea { border: 1px solid var(--input-border); padding: 9px 12px; border-radius: 8px; min-width: 0 }
+input::placeholder, textarea::placeholder, small { color: var(--muted) }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
 * { scrollbar-color: var(--scroll-thumb) transparent }
 ::-webkit-scrollbar { width: 10px; height: 10px }

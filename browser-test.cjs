@@ -103,6 +103,110 @@ function mountHook(createHook){
  }
  return {react,mount:()=>{rerender();return ()=>latest},rerender,unmount:()=>{for(const fn of cleanups.values())fn()}}
 }
+async function batchDownloads(){
+ const batch=loadHelpers('batch.ts',{URL,TextEncoder})
+ const a='https://example.invalid/資料%20a.pdf?sig=first&x=1'
+ const b=a.replace('first','other'),c='http://example.invalid/no-extension'
+ const raw='  '+a+' \r\n\n'+b+'\n'+a+'\n'+c
+ const parsed=batch.parseLinks(raw)
+ assert.equal(parsed.duplicates,1)
+ assert.equal(JSON.stringify(parsed.links.map(l=>[l.line,l.url])),JSON.stringify([[1,a],[3,b],[5,c]]))
+ assert.ok(!parsed.links[0].origin.includes('sig'))
+ const bad=batch.parseLinks('\nnope\nftp://x\nhttps://\nhttps://user:pass@host\nhttp://a/b\tc\nhttps:///file\nnope')
+ assert.equal(bad.invalid,7)
+ assert.equal(bad.issues[0].line,2)
+ assert.ok(!JSON.stringify(bad.issues).includes('pass@host'))
+ for(const n of [1,10,100,500,501]){
+  const result=batch.parseLinks(Array.from({length:n},(_,i)=>c+'?i='+i).join('\n'))
+  assert.equal(!!result.error,n>500)
+  if(n<=500)assert.equal(result.links.length,n)
+ }
+ assert.ok(batch.parseLinks('é'.repeat(524289)).error)
+ assert.equal(batch.parseLinks(c+'?x='+'b'.repeat(65536)).links.length,1)
+ assert.equal(batch.batchTime('2000-01-01T12:00'),0)
+ assert.equal(batch.batchTime('2037-02-30T12:00'),0)
+ assert.equal(batch.batchTime('2099-02-28T12:00'),new Date(2099,1,28,12).getTime()/1000)
+ let hook,reply,submissions=[],added=0
+ const h=mountHook(()=>hook(count=>{added+=count}))
+ const action=async(op,arg)=>{
+  if(op==='previewBatch'){
+   if(arg.some(e=>e.name==='CON'))throw 'Invalid file name'
+   return {names:arg.map(e=>e.name||'a.pdf'),ticket:'once',categories:{},rules:[],folder:'/default'}
+  }
+  assert.equal(op,'addBatch')
+  submissions.push(arg)
+  return new Promise((resolve,reject)=>{reply={resolve,reject}})
+ }
+ hook=loadHelpers('hooks.ts',{require:name=>({react:h.react,'./batch':batch,'./api':{action}})[name]}).useBatch
+ const get=h.mount()
+ get().edit(raw+'\nunsupported')
+ await get().next()
+ assert.equal(get().step,2)
+ get().removeInvalid()
+ get().selectAll(false)
+ assert.equal(get().selected.length,0)
+ get().selectAll(true)
+ get().update(b,{selected:false})
+ get().update(c,{name:'CON'})
+ get().remove(a)
+ assert.equal(get().input.duplicates,0)
+ assert.equal(get().selected.length,1)
+ get().back()
+ get().edit(c+'\n'+b)
+ await get().next()
+ assert.equal(get().selected[0].name,'CON')
+ assert.equal(get().selected[0].url,c)
+ await get().next()
+ assert.equal(get().step,2)
+ assert.match(get().error,/file name/)
+ get().update(c,{name:'custom'})
+ get().update(b,{selected:true})
+ await get().next()
+ get().setCommon(true)
+ get().setQueue('Files')
+ get().setStart('later')
+ let pick
+ const picker=mountHook(()=>Directory({value:get().directory,change:get().setDirectory,placeholder:''}))
+ const react={...require('react'),...picker.react}
+ const {Directory}=loadHelpers('dialogs.tsx',{require:name=>({
+  react:{...react,default:react},'./api':{chooseDirectory:()=>new Promise(r=>{pick=r})},
+  './button':{Button:'button'},'lucide-react':{Folder:'span'}
+ })[name]})
+ const controls=picker.mount()
+ const fields=()=>controls().props.children[0].props.children
+ const delayed=fields()[1].props.onClick()
+ get().setQueue('Updated')
+ pick('/new path')
+ await delayed
+ assert.equal(get().directory,'/new path')
+ const stale=fields()[1].props.onClick()
+ fields()[0].props.onChange({target:{value:'/edited'}})
+ pick('/stale')
+ await stale
+ assert.equal(get().directory,'/edited')
+ picker.unmount()
+ const submit=get().next
+ const saving=submit()
+ await submit()
+ assert.equal(submissions.length,1)
+ assert.equal(submissions[0].entries[1].name,undefined)
+ assert.equal(submissions[0].entries[0].name,'custom')
+ assert.equal(submissions[0].queue,'Updated')
+ reply.resolve({error:'Write failed'})
+ await saving
+ assert.equal(get().error,'Write failed')
+ assert.equal(get().directory,'/edited')
+ assert.equal(get().selected.length,2)
+ const retry=get().next()
+ reply.reject(Error('transport'))
+ await retry
+ await get().next()
+ assert.equal(get().uncertain,true)
+ assert.equal(submissions.length,2)
+ assert.equal(added,0)
+ h.unmount()
+ return 'Batch parsing, selection, folder picker, validation and submission checks passed'
+}
 async function settingsSync(){
  const flush=()=>new Promise(r=>setTimeout(r,0))
  class FakeEvent{constructor(type){this.type=type}}
@@ -457,7 +561,7 @@ async function settingsSync(){
   const Icon=()=>null
   const iconsProxy=new Proxy({},{get:()=>Icon})
   const dialogsMod=loadHelpers('dialogs.tsx',{
-   require:name=>name==='react'?{...realReact,default:realReact,useState:v=>[v,()=>{}],useEffect:()=>{}}:name==='lucide-react'?iconsProxy:name==='./api'?apiMod:name==='./button'?{Button:p=>realReact.createElement('button',p)}:null
+   require:name=>name==='react'?{...realReact,default:realReact,useRef:current=>({current}),useState:v=>[v,()=>{}],useEffect:()=>{}}:name==='lucide-react'?iconsProxy:name==='./api'?apiMod:name==='./button'?{Button:p=>realReact.createElement('button',p)}:null
   })
   loadHelpers('settings.tsx',{
    require:name=>({
@@ -896,7 +1000,7 @@ async function run(label){
 }
 // An unresolved suggest callback must fail the test even if the event loop is otherwise idle.
 const watchdog=setTimeout(()=>{throw Error('Browser handoff timed out')},10000)
-Promise.all([...['chrome','chromium','firefox'].map(run),completionActions(),settingsSync()]).then(results=>{
+Promise.all([...['chrome','chromium','firefox'].map(run),completionActions(),settingsSync(),batchDownloads()]).then(results=>{
  fs.mkdirSync('target',{recursive:true})
  fs.writeFileSync('target/browser-tests.txt',results.join('\n'))
 }).catch(error=>{fs.writeFileSync('target/browser-error.txt',error.stack);console.error(error);process.exitCode=1}).finally(()=>clearTimeout(watchdog))
