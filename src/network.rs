@@ -29,7 +29,7 @@ struct Budget {
 
 pub struct Origin {
     budget: Mutex<Budget>,
-    wake: Notify,
+    pub(super) wake: Notify,
 }
 
 pub struct Permit(Arc<Origin>, Arc<AtomicU64>);
@@ -86,19 +86,59 @@ async fn acquire(w: &Worker, url: &Url) -> Permit {
         let until = {
             let mut b = origin.budget.lock().unwrap();
             let cap = w.config.lock().unwrap().0.origin;
-            if b.until <= Instant::now() && b.count < b.capacity.min(cap) {
+            if b.until > Instant::now() {
+                Some(b.until)
+            } else if b.count < b.capacity.min(cap) {
                 b.count += 1;
                 w.live.connections.fetch_add(1, Relaxed);
                 return Permit(origin.clone(), w.live.connections.clone());
+            } else {
+                None
             }
-            b.until
         };
-        if until > Instant::now() {
+        if let Some(until) = until {
             tokio::time::sleep_until(until).await;
         } else {
             changed.await;
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn origin_restrictions_survive_settings_changes() -> R<()> {
+    let root = tempfile::tempdir()?;
+    let s = App::new(database(":memory:".into())?, root.path().into(), 0, None)?;
+    let url = Url::parse("http://127.0.0.1:8000")?;
+    let w = s.start(
+        &prepare_job(url.as_str(), "")?,
+        Settings::default().client()?,
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let held = acquire(&w, &url).await;
+        held.restrict(0, 2);
+        settings::apply(&s, json!({"origin":1}))?;
+        settings::apply(&s, json!({"origin":32}))?;
+        let other = acquire(&w, &Url::parse("http://127.0.0.1:8001")?).await;
+        tokio::select! {
+            biased;
+            _ = acquire(&w, &url) => panic!("adaptive ceiling bypassed"),
+            _ = std::future::ready(()) => {}
+        }
+        held.restrict(60, 2);
+        drop(held);
+        settings::apply(&s, json!({"origin":1}))?;
+        settings::apply(&s, json!({"origin":32}))?;
+        tokio::select! {
+            biased;
+            _ = acquire(&w, &url) => panic!("cooldown bypassed"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(other);
+        assert_eq!(w.live.connections.load(Relaxed), 0);
+        Ok(())
+    })
+    .await?
 }
 
 pub struct Limiter {

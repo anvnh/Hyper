@@ -191,12 +191,12 @@ mod tests {
         assert!(!folder.exists());
         let at = now() + 3600;
         let mut request = json!({"ticket":review["ticket"],"entries":entries,"start":"schedule","at":at,"queue":" Q "});
-        assert_eq!(add(&s, request.clone())?, 3);
-        assert!(add(&s, request.clone()).is_err());
         settings::apply(
             &s,
             json!({"directory":root.path().join("New"), "categories":{"Documents":""}}),
         )?;
+        assert_eq!(add(&s, request.clone())?, 3);
+        assert!(add(&s, request.clone()).is_err());
         request["entries"] = json!([entries[0]]);
         request["ticket"] = preview(&s, request["entries"].clone())?["ticket"].clone();
         request["start"] = json!("later");
@@ -253,10 +253,15 @@ mod tests {
         let mut too_many = entries.clone();
         too_many.push(json!({"line":501,"url":"https://example.invalid/501"}));
         assert!(preview(&s, json!(too_many)).is_err());
+        let expired = preview(&s, json!([entries[0]]))?["ticket"].clone();
         let ticket = preview(&s, json!(entries))?["ticket"].clone();
+        let unavailable = root.path().join("occupied");
+        std::fs::write(&unavailable, b"keep")?;
         let folder = root.path().join("new");
         let request = json!({"entries":entries,"ticket":ticket,"start":"now","at":0,"queue":"Main","directory":folder});
         for bad in [
+            json!({"ticket":expired}),
+            json!({"directory":unavailable}),
             json!({"entries":[]}),
             json!({"queue":" "}),
             json!({"queue":"a".repeat(129)}),
@@ -302,6 +307,7 @@ mod tests {
             assert!(add(&s, draft).is_err());
         }
         assert!(!folder.exists());
+        assert_eq!(std::fs::read(unavailable)?, b"keep");
         for id in [2, 6] {
             s.db.lock().unwrap().execute_batch(&format!(
                 "CREATE TEMP TRIGGER fail BEFORE UPDATE ON jobs WHEN NEW.id={id}

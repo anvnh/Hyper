@@ -73,7 +73,23 @@ After interruption check the browser and Hyper's Review entries before restartin
 
 Run the debug binary with `--test-confirmation-windows` to exercise simultaneous Tauri windows in a temporary profile. The test closes one offer, submits the other through the embedded page, checks the loopback download, progress and completion windows, switches themes across open windows and verifies the completion opt-out. It checks Settings navigation, validation, Apply, Cancel and OK while a download is active or completing. It also backs out of bulk removal and confirms cancellation of two scheduled downloads.
 
-Run `npm run test:browser` for simulated extension APIs, then `cargo fmt --check`, `cargo check`, `cargo clippy`, `cargo test` and `cargo build --release`. Run the debug binary with `--screenshot check.png` for isolated loopback checks, migration tests and a window capture. See BENCHMARK.md for measurement details and limitations.
+Run the following checks from the repository root with stable Rust and Node.js 24 LTS.
+
+```sh
+npm ci
+npm run typecheck
+npm run test:browser
+npm run build
+cargo fmt --check
+cargo check --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+The frontend CI job runs the simulations through `npm run build`, which runs them before Vite. Cargo also calls that script from `build.rs`. The Windows and Ubuntu jobs run the Rust checks, then build the debug binary with `cargo build --locked` for a separate automated window check using WebView2 or WebKitGTK under Xvfb with D-Bus.
+
+In a disposable OS account, run the debug binary with `--screenshot check.png` for loopback checks, migration tests and a window capture. This mode creates the profile directory even though its database is in memory. See [stabilization results and manual checks](docs/STABILIZATION.md) for browser, filesystem and desktop requirements and [BENCHMARK.md](BENCHMARK.md) for measurement limits.
 
 To exercise the desktop in isolation, run a debug build with `--test-progress-windows`. It uses a temporary history and download directory and skips the tray and browser registration. On Windows, use a separate `WEBVIEW2_USER_DATA_FOLDER` for a parallel test session to avoid a runtime conflict with an existing instance. Add two test downloads, close and reopen their windows, pause one, and confirm the other continues. Check the speed limit, the cancel confirmation, and the completed-file actions. Use disposable test files only.
 

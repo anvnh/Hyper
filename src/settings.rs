@@ -169,6 +169,11 @@ fn apply_revision(s: &Shared, changes: Value) -> R<(Value, u64)> {
         s.rate.set(n);
     }
     drop(db);
+    if cfg.origin > previous.origin {
+        for origin in s.origins.lock().unwrap().values() {
+            origin.wake.notify_waiters();
+        }
+    }
     if cfg.theme != previous.theme || cfg.notifications.dialog != previous.notifications.dialog {
         appearance::changed(s);
     }

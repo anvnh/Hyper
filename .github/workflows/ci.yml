@@ -1,0 +1,90 @@
+name: Stable core
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      # Runs npm run test:browser before vite build.
+      - run: npm run build
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - if: runner.os == 'Linux'
+        name: Install Tauri and graphical test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libssl-dev librsvg2-dev libayatana-appindicator3-dev libdbus-1-dev libxdo-dev \
+            xvfb xauth dbus-x11
+      - if: runner.os == 'Windows'
+        name: Check MSVC, Windows SDK and WebView2
+        shell: pwsh
+        run: |
+          $programs = ${env:ProgramFiles(x86)}
+          $vs = & "$programs\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          if (!(Test-Path "$programs\Windows Kits\10\Lib\*\um\x64\kernel32.lib")) { throw 'Windows SDK not found' }
+          if (!(Test-Path "$programs\Microsoft\EdgeWebView\Application\*\msedgewebview2.exe")) { throw 'WebView2 not found' }
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: npm ci
+      - run: cargo fmt --check
+      - run: cargo check --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: cargo build --locked
+      - name: Test embedded windows under Xvfb
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config" XDG_DATA_HOME="$RUNNER_TEMP/data" XDG_CACHE_HOME="$RUNNER_TEMP/cache"
+          mkdir -p "$XDG_CONFIG_HOME"
+          echo "XDG_DOWNLOAD_DIR=\"$RUNNER_TEMP/downloads\"" > "$XDG_CONFIG_HOME/user-dirs.dirs"
+          dbus-run-session -- xvfb-run -a ./target/debug/hyper-manager --test-confirmation-windows
+      - name: Test embedded windows with WebView2
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $env:WEBVIEW2_USER_DATA_FOLDER = "$env:RUNNER_TEMP\webview"
+          $app = Start-Process .\target\debug\hyper-manager.exe -ArgumentList '--test-confirmation-windows' -Wait -PassThru
+          exit $app.ExitCode

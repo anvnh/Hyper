@@ -3,27 +3,28 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "build": "npm run test:browser && vite build",
     "test:browser": "node browser-test.cjs"
   },
   "dependencies": {
+    "@radix-ui/react-slot": "1.2.3",
+    "@tauri-apps/api": "2",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2",
+    "html2canvas": "1.4.1",
+    "lucide-react": "0.468.0",
     "react": "18",
     "react-dom": "18",
-    "@tauri-apps/api": "2",
-    "lucide-react": "0.468.0",
-    "html2canvas": "1.4.1",
-    "class-variance-authority": "0.7.1",
-    "@radix-ui/react-slot": "1.2.3",
-    "tailwind-merge": "2",
-    "clsx": "2"
+    "tailwind-merge": "2"
   },
   "devDependencies": {
-    "vite": "5",
-    "typescript": "5",
-    "tailwindcss": "3",
+    "@types/react": "18",
+    "@types/react-dom": "18",
     "autoprefixer": "10",
     "postcss": "8",
-    "@types/react": "18",
-    "@types/react-dom": "18"
+    "tailwindcss": "3",
+    "typescript": "5",
+    "vite": "7.3"
   }
 }

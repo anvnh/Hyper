@@ -121,6 +121,7 @@ async function batchDownloads(){
   assert.equal(!!result.error,n>500)
   if(n<=500)assert.equal(result.links.length,n)
  }
+ assert.equal(batch.oversized('é'.repeat(524288)),false)
  assert.ok(batch.parseLinks('é'.repeat(524289)).error)
  assert.equal(batch.parseLinks(c+'?x='+'b'.repeat(65536)).links.length,1)
  assert.equal(batch.batchTime('2000-01-01T12:00'),0)
@@ -129,6 +130,7 @@ async function batchDownloads(){
  let hook,reply,submissions=[],added=0
  const h=mountHook(()=>hook(count=>{added+=count}))
  const action=async(op,arg)=>{
+  if(op==='pasteBatch')return 'é'.repeat(524289)
   if(op==='previewBatch'){
    if(arg.some(e=>e.name==='CON'))throw 'Invalid file name'
    return {names:arg.map(e=>e.name||'a.pdf'),ticket:'once',categories:{},rules:[],folder:'/default'}
@@ -139,12 +141,19 @@ async function batchDownloads(){
  }
  hook=loadHelpers('hooks.ts',{require:name=>({react:h.react,'./batch':batch,'./api':{action}})[name]}).useBatch
  const get=h.mount()
+ await get().next()
+ assert.equal(get().step,1)
  get().edit(raw+'\nunsupported')
+ await get().next(true)
+ assert.match(get().error,/1 MiB/)
+ assert.equal(get().input.text,raw+'\nunsupported')
  await get().next()
  assert.equal(get().step,2)
  get().removeInvalid()
  get().selectAll(false)
  assert.equal(get().selected.length,0)
+ await get().next()
+ assert.equal(get().step,2)
  get().selectAll(true)
  get().update(b,{selected:false})
  get().update(c,{name:'CON'})
@@ -160,6 +169,8 @@ async function batchDownloads(){
  assert.equal(get().step,2)
  assert.match(get().error,/file name/)
  get().update(c,{name:'custom'})
+ get().update(b,{name:'temporary'})
+ get().update(b,{name:''})
  get().update(b,{selected:true})
  await get().next()
  get().setCommon(true)
@@ -205,6 +216,13 @@ async function batchDownloads(){
  assert.equal(submissions.length,2)
  assert.equal(added,0)
  h.unmount()
+ const reopened=mountHook(()=>freshHook(()=>{}))
+ const freshHook=loadHelpers('hooks.ts',{require:name=>({react:reopened.react,'./batch':batch,'./api':{action}})[name]}).useBatch
+ const fresh=reopened.mount()
+ assert.equal(fresh().step,1)
+ assert.equal(fresh().input.text,'')
+ assert.equal(fresh().uncertain,false)
+ reopened.unmount()
  return 'Batch parsing, selection, folder picker, validation and submission checks passed'
 }
 async function settingsSync(){
@@ -748,7 +766,12 @@ async function run(label){
   windows:{create:async opt=>{token=opt.url.split('#')[1];assert.ok(!opt.url.includes('secret'));return {id:6}},onRemoved:event()},
   alarms:{onAlarm:event(),create:async()=>{},clear:async()=>{}},contextMenus:{onClicked:event()},
   downloads:{onCreated:event(),onDeterminingFilename:event(),search:async()=>[dl],pause:async()=>{log.push('pause');if(fail==='noPause')throw Error();dl.paused=true},
-    resume:async()=>{dl.paused=false;log.push('resume')},cancel:async()=>{log.push('cancel');if(fail==='noCancel')throw Error();dl.state='interrupted'}}
+    resume:async()=>{dl.paused=false;log.push('resume')},cancel:async()=>{
+     log.push('cancel')
+     if(fail==='noCancel'||fail==='rejectCancel')throw Error()
+     dl.state='interrupted'
+     if(fail==='lostCancel')throw Error()
+    }}
  }
  const env={URL,crypto,clearTimeout,setTimeout:(fn,n)=>n===15000?setTimeout(fn,n).unref():setTimeout(fn,n),navigator:{language:'en'},[dir==='chrome'?'chrome':'browser']:api}
  vm.runInNewContext(fs.readFileSync(dir+'/menu.js','utf8')+'\nglobalThis.chooseTest=choose;globalThis.reset=()=>candidates.clear()',env)
@@ -785,6 +808,14 @@ async function run(label){
    else assert.ok(log.indexOf('commit')>log.indexOf('cancel'))
    assert.ok(!log.includes('resume'))
    if(fail==='commit'){fail='';log.length=0;await api.runtime.onStartup.fire();assert.deepEqual(log,['commit'])}
+ }
+ for(fail of ['rejectCancel','lostCancel']){
+   fresh()
+   await api.downloads.onCreated.fire(dl)
+   await api.runtime.onStartup.fire()
+   const expected=['prompt','pause','prepare','cancel']
+   if(fail==='rejectCancel')expected.push('abort','resume')
+   assert.deepEqual(log,expected)
  }
  for(fail of ['deadline','split']){
    fresh()

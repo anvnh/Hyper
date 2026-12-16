@@ -265,6 +265,57 @@ async fn receive(listener: &TcpListener) -> R<(TcpStream, String)> {
     Ok((socket, String::from_utf8(request)?.to_ascii_lowercase()))
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn live_origin_limit() -> R<()> {
+    timeout(Duration::from_secs(5), async {
+        let root = tempfile::tempdir()?;
+        let s = open(root.path())?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let job = prepare_job(&url, "")?;
+        let w = s.start(&job, s.config.lock().unwrap().1.clone());
+        let set = |origin| settings::apply(&s, json!({"origin":origin}));
+        set(1)?;
+        async fn headers(server: &TcpListener) -> R<TcpStream> {
+            let (mut socket, _) = receive(server).await?;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .await?;
+            Ok(socket)
+        }
+        let get = || network::get(&w, &url, None, "");
+        let (first, socket) = tokio::try_join!(get(), headers(&listener))?;
+        let mut second = std::pin::pin!(get());
+        // Poll through the budget check before changing settings.
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("second request finished early"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(w.live.connections.load(Relaxed), 1);
+        set(2)?;
+        let (second, other) = tokio::try_join!(second, headers(&listener))?;
+        assert_eq!(w.live.connections.load(Relaxed), 2);
+        set(1)?;
+        let mut third = std::pin::pin!(get());
+        drop((first, socket));
+        tokio::select! {
+            biased;
+            _ = &mut third => panic!("decreased limit ignored"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(w.live.connections.load(Relaxed), 1);
+        for limit in [2, 1, 3, 1, 2] {
+            set(limit)?;
+        }
+        let _third = tokio::try_join!(third, headers(&listener))?;
+        drop((second, other));
+        Ok(())
+    })
+    .await?
+}
+
 async fn policy_check() -> R<String> {
     let folder = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))?;
     let root = folder.path();
@@ -413,6 +464,138 @@ async fn limit_check() -> R<String> {
 fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_tls_connection_times_out() -> R<()> {
+    let root = tempfile::tempdir()?;
+    let s = open(root.path())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("https://{}/file", listener.local_addr()?);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(1))
+        .build()?;
+    let w = s.start(&prepare_job(&url, "")?, client);
+    timeout(Duration::from_secs(5), async {
+        let request = network::get(&w, &url, None, "");
+        let (result, socket) = tokio::join!(request, listener.accept());
+        let _held = socket?;
+        let error = result.err().expect("TLS handshake stalled");
+        ensure!(error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout));
+        ensure!(network::retryable(&error) && w.live.connections.load(Relaxed) == 0);
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn resume_rejects_stale_or_missing_bytes() -> R<()> {
+    timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/file", listener.local_addr()?);
+        for case in ["tag", "resource", "missing", "weak"] {
+            let root = tempfile::tempdir()?;
+            let s = open(root.path())?;
+            std::fs::create_dir(&s.folder)?;
+            {
+                let mut db = s.db.lock().unwrap();
+                enqueue(&mut db, &url, 0, "Main", false)?;
+                let mut job = read(&db, 1)?;
+                job.status = "Downloading".into();
+                job.size = 5;
+                job.done = 2;
+                job.tag = if case == "tag" { "\"old\"" } else { "\"v\"" }.into();
+                job.resource = if case == "resource" { format!("{url}/old") } else { url.clone() };
+                if case != "missing" {
+                    std::fs::write(job.partial(&s.folder), b"xx...")?;
+                }
+                save(&db, &job)?;
+                db.execute("INSERT INTO segments(job,start,end,prefix_len,prefix_digest) VALUES(1,0,5,2,?)", [digest(b"xx")])?;
+            }
+            drop(s);
+            let s = open(root.path())?;
+            let task = tokio::spawn(run(s.clone()));
+            let (mut probe, _) = receive(&listener).await?;
+            let tag = if case == "weak" { "W/\"v\"" } else { "\"v\"" };
+            probe.write_all(format!("HTTP/1.1 206 Partial Content\r\nETag: {tag}\r\nContent-Range: bytes 0-0/5\r\nContent-Length: 1\r\nConnection: close\r\n\r\nh").as_bytes()).await?;
+            let (mut body, req) = receive(&listener).await?;
+            if case == "weak" {
+                ensure!(!req.contains("range:"));
+                body.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await?;
+            } else {
+                ensure!(req.contains("range: bytes=0-4\r\n"), "stale prefix reused for {case}");
+                body.write_all(b"HTTP/1.1 206 Partial Content\r\nETag: \"v\"\r\nContent-Range: bytes 0-4/5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await?;
+            }
+            let job = status(&s, 1, "Complete").await?;
+            ensure!(job.digest == digest(b"hello"));
+            task.abort();
+            let _ = task.await;
+        }
+        Ok(())
+    }).await?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn recovery_checks_publication_and_finishes_cleanup() -> R<()> {
+    let root = tempfile::tempdir()?;
+    let s = open(root.path())?;
+    std::fs::create_dir(&s.folder)?;
+    {
+        let mut db = s.db.lock().unwrap();
+        for state in ["Finalizing", "Cancelling", "Removing"] {
+            enqueue(
+                &mut db,
+                &format!("http://127.0.0.1/{state}"),
+                0,
+                "Main",
+                false,
+            )?;
+            let mut job = read(&db, db.last_insert_rowid())?;
+            job.status = state.into();
+            job.size = 5;
+            job.done = 5;
+            job.digest = digest(b"hello");
+            std::fs::write(job.partial(&s.folder), b"wrong")?;
+            save(&db, &job)?;
+        }
+    }
+    drop(s);
+    let s = open(root.path())?;
+    let task = tokio::spawn(run(s.clone()));
+    let job = status(&s, 1, "Failed").await?;
+    ensure!(job.status.contains("SHA-256"));
+    ensure!(!job.destination(&s.folder)?.exists());
+    ensure!(std::fs::read(job.partial(&s.folder))? == b"wrong");
+    ensure!(std::fs::read_dir(&s.folder)?.count() == 1);
+    let list = jobs(&s.db.lock().unwrap())?;
+    ensure!(list.len() == 2 && list[1].status == "Cancelled");
+    // Even verified bytes must stay staged if Finalizing cannot be persisted.
+    let part = job.partial(&s.folder);
+    std::fs::write(&part, b"hello")?;
+    s.db.lock().unwrap().execute_batch(
+        "CREATE TEMP TRIGGER fail_publish BEFORE UPDATE ON jobs WHEN NEW.state='Finalizing'
+         BEGIN SELECT RAISE(ABORT,'publication blocked'); END;",
+    )?;
+    ipc::handle(&s, "retry", json!(1))?;
+    ensure!(status(&s, 1, "Failed")
+        .await?
+        .status
+        .contains("publication blocked"));
+    ensure!(std::fs::read(part)? == b"hello" && !job.destination(&s.folder)?.exists());
+    s.db.lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_publish")?;
+    ipc::handle(&s, "retry", json!(1))?;
+    status(&s, 1, "Complete").await?;
+    task.abort();
+    let _ = task.await;
+    Ok(())
 }
 
 async fn integrity_check() -> R<String> {
